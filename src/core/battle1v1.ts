@@ -1,9 +1,12 @@
+import { sanitizeMatchReplay } from './privacy.js';
 import { buildPlaybackTimeline } from './pacing.js';
 import type { AgentMascotId, MatchOutcome, MatchReplay } from './types.js';
 
 export interface Battle1v1SideStats {
   matchId: string;
   title: string;
+  privateTitle: string;
+  privateModel: string;
   agent: string;
   agentLabel: string;
   mascotId: AgentMascotId;
@@ -69,7 +72,10 @@ function buildSideStats(
   const pacedDurationMs =
     pacedMsOverride ?? buildPlaybackTimeline(replay, { smartPacing: true, mode: 'full' }).pacedDurationMs;
 
+  const privateReplay = sanitizeMatchReplay(replay);
   return {
+    privateTitle: privateReplay.title,
+    privateModel: privateReplay.cleanModelName,
     matchId: replay.id,
     title: titleOverride?.trim() || replay.title,
     agent: replay.agent,

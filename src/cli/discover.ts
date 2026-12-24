@@ -50,7 +50,7 @@ interface DefaultFolderSpec {
 
 const MAX_SESSION_FILES = 120;
 const MAX_PER_SOURCE_FILES = 35;
-const MAX_FILE_SIZE_BYTES = 25 * 1024 * 1024; // 25 MB safety cap
+export const MAX_FILE_SIZE_BYTES = 25 * 1024 * 1024;
 const MAX_WALK_DEPTH = 5;
 
 const SKIPPED_DIRS = new Set([
@@ -188,6 +188,10 @@ function shortPathHash(inputPath: string): string {
   return crypto.createHash('sha1').update(normalized).digest('hex').slice(0, 6);
 }
 
+export function publicMatchId(id: string): string {
+  return 'match-' + crypto.createHash('sha256').update(id).digest('hex').slice(0, 32);
+}
+
 function deriveSessionId(rootDir: string, fullPath: string, fileName: string): string {
   const lower = fileName.toLowerCase();
   if (lower === 'transcript.jsonl') {
@@ -277,7 +281,9 @@ async function discoverFromSources(sources: readonly ScanSource[]): Promise<Disc
   for (const source of sources) {
     if (!(await isDirectory(source.dir))) continue;
     const batch: DiscoveredSessionFile[] = [];
-    await walkSessionFiles(source.dir, source.dir, 0, batch, seenPaths, source.exactFileName);
+    const canonical = await fs.realpath(source.dir).catch(() => undefined);
+    if (!canonical) continue;
+    await walkSessionFiles(canonical, canonical, 0, batch, seenPaths, source.exactFileName);
     batch.sort((a, b) => b.mtimeMs - a.mtimeMs);
     combined.push(...batch.slice(0, MAX_PER_SOURCE_FILES));
   }
@@ -326,7 +332,8 @@ export class LocalSessionStore {
     private readonly demoOnly: boolean = false,
   ) {}
 
-  public clearCache(): void {
+  public async clearCache(): Promise<void> {
+    await this.loading;
     this.cache.clear();
   }
 
@@ -340,6 +347,8 @@ export class LocalSessionStore {
 
   public async resolveCustomFolderIdentifier(pathOrId: string): Promise<string> {
     const customPaths = await loadCustomFolders();
+    const stablePath = customPaths.find((folder) => 'custom-' + publicMatchId(folder) === pathOrId);
+    if (stablePath) return stablePath;
     const idMatch = pathOrId.match(/^custom-(\d+)$/);
     if (idMatch?.[1]) {
       const idx = Number(idMatch[1]) - 1;
@@ -365,7 +374,7 @@ export class LocalSessionStore {
     const customPaths = await loadCustomFolders();
     const customFolders: FolderEntry[] = await Promise.all(
       customPaths.map(async (folderPath, index) => {
-        const id = `custom-${index + 1}`;
+        const id = 'custom-' + publicMatchId(folderPath);
         return {
           id,
           path: streamerMode ? id : folderPath,
@@ -417,7 +426,16 @@ export class LocalSessionStore {
     };
   }
 
-  public async loadLocalReplays(): Promise<MatchReplay[]> {
+  private loading: Promise<MatchReplay[]> | undefined;
+
+  public loadLocalReplays(): Promise<MatchReplay[]> {
+    if (!this.loading) {
+      this.loading = this.scanLocalReplays().finally(() => { this.loading = undefined; });
+    }
+    return this.loading;
+  }
+
+  private async scanLocalReplays(): Promise<MatchReplay[]> {
     if (this.demoOnly) return [];
 
     const customDirs = await loadCustomFolders();
@@ -440,7 +458,7 @@ export class LocalSessionStore {
       }
     }
 
-    const replays: MatchReplay[] = [];
+    const parsedFiles: Array<{ filePath: string; replay: MatchReplay }> = [];
     const usedIds = new Set<string>();
 
     const ensureUniqueReplay = (replay: MatchReplay, filePath: string): MatchReplay => {
@@ -462,12 +480,32 @@ export class LocalSessionStore {
     for (const item of files) {
       const cached = this.cache.get(item.filePath);
       if (cached && cached.mtimeMs === item.mtimeMs) {
-        replays.push(ensureUniqueReplay(cached.replay, item.filePath));
+        parsedFiles.push({ filePath: item.filePath, replay: cached.replay });
         continue;
       }
 
       try {
-        const raw = await fs.readFile(item.filePath, 'utf8');
+        const canonical = await fs.realpath(item.filePath);
+        const sameFile = process.platform === 'win32'
+          ? canonical.toLowerCase() === item.filePath.toLowerCase()
+          : canonical === item.filePath;
+        if (!sameFile) continue;
+        const file = await fs.open(canonical, 'r');
+        let raw: string;
+        try {
+          const stat = await file.stat();
+          if (!stat.isFile() || stat.size === 0 || stat.size > MAX_FILE_SIZE_BYTES) continue;
+          const buffer = Buffer.alloc(stat.size);
+          let offset = 0;
+          while (offset < buffer.length) {
+            const { bytesRead } = await file.read(buffer, offset, buffer.length - offset);
+            if (!bytesRead) break;
+            offset += bytesRead;
+          }
+          raw = buffer.toString('utf8', 0, offset);
+        } finally {
+          await file.close();
+        }
         const fileName = path.basename(item.filePath);
         const parser = detectParser(raw, fileName);
         if (!parser) {
@@ -482,15 +520,19 @@ export class LocalSessionStore {
         });
         // Skip sessions that contained zero parseable actions beyond start/end
         if (parsedReplay.events.length <= 2) continue;
-        const uniqueReplay = ensureUniqueReplay(parsedReplay, item.filePath);
-        this.cache.set(item.filePath, { mtimeMs: item.mtimeMs, replay: uniqueReplay });
-        replays.push(uniqueReplay);
+        this.cache.set(item.filePath, { mtimeMs: item.mtimeMs, replay: parsedReplay });
+        parsedFiles.push({ filePath: item.filePath, replay: parsedReplay });
       } catch {
         // Ignore unreadable or corrupt session files
       }
     }
 
-    return replays;
+    // Resolve collisions in path order so a log's ID cannot change as files are updated.
+    const uniqueByPath = new Map<string, MatchReplay>();
+    for (const item of [...parsedFiles].sort((a, b) => a.filePath.localeCompare(b.filePath))) {
+      uniqueByPath.set(item.filePath, ensureUniqueReplay(item.replay, item.filePath));
+    }
+    return parsedFiles.map((item) => uniqueByPath.get(item.filePath)!);
   }
 
   public async findReplayById(id: string): Promise<MatchReplay | undefined> {
@@ -498,6 +540,6 @@ export class LocalSessionStore {
     if (uploaded) return uploaded;
 
     const locals = await this.loadLocalReplays();
-    return locals.find((r) => r.id === id);
+    return locals.find((r) => r.id === id || publicMatchId(r.id) === id);
   }
 }

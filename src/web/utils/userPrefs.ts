@@ -2,7 +2,7 @@ const CUSTOM_TITLES_KEY = 'clutchcast:customTitles:v1';
 const FAVORITES_KEY = 'clutchcast:favorites:v1';
 
 function safeReadJson<T>(key: string, fallback: T): T {
-  if (typeof window === 'undefined' || !window.localStorage) {
+  if (typeof window === 'undefined') {
     return fallback;
   }
   try {
@@ -15,7 +15,7 @@ function safeReadJson<T>(key: string, fallback: T): T {
 }
 
 function safeWriteJson(key: string, value: unknown): void {
-  if (typeof window === 'undefined' || !window.localStorage) {
+  if (typeof window === 'undefined') {
     return;
   }
   try {
@@ -80,4 +80,31 @@ export function toggleFavoriteId(matchId: string, current?: Set<string>): Set<st
   }
   safeWriteJson(FAVORITES_KEY, Array.from(next));
   return next;
+}
+
+export async function migrateLocalMatchPrefs(): Promise<{
+  titles: Record<string, string>;
+  favorites: Set<string>;
+} | undefined> {
+  if (!globalThis.crypto?.subtle) return undefined;
+  const ids = new Set([...Object.keys(loadCustomTitles()), ...loadFavorites()]);
+  const legacy = [...ids].filter((id) => id.startsWith('local-'));
+  if (!legacy.length) return undefined;
+
+  const replacements = await Promise.all(legacy.map(async (id) => {
+    const digest = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(id));
+    const hex = Array.from(new Uint8Array(digest, 0, 16), (byte) => byte.toString(16).padStart(2, '0')).join('');
+    return [id, 'match-' + hex] as const;
+  }));
+  const titles = loadCustomTitles();
+  const favorites = loadFavorites();
+  for (const [previous, next] of replacements) {
+    const title = titles[previous];
+    if (title) titles[next] ??= title;
+    delete titles[previous];
+    if (favorites.delete(previous)) favorites.add(next);
+  }
+  safeWriteJson(CUSTOM_TITLES_KEY, titles);
+  safeWriteJson(FAVORITES_KEY, [...favorites]);
+  return { titles, favorites };
 }

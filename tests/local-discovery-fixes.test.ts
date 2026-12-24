@@ -2,6 +2,7 @@ import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
+import { publicMatchId } from '../src/cli/discover.js';
 import { createClutchCastApp } from '../src/cli/server.js';
 import { sanitizeMatchReplay } from '../src/core/index.js';
 import { detectAndParse } from '../src/parsers/index.js';
@@ -217,7 +218,7 @@ describe('Local Discovery & Real Transcript Schema Fixes', () => {
       .filter((m) => m.source === 'local')
       .map((m) => m.id)
       .sort();
-    expect(localIds).toEqual(['local-agy-conv-aaa', 'local-agy-conv-bbb']);
+    expect(localIds).toEqual(['local-agy-conv-aaa', 'local-agy-conv-bbb'].map(publicMatchId).sort());
 
     const rescanRes = await app.request('/api/folders/rescan?streamer=true', { method: 'POST' });
     expect(rescanRes.status).toBe(200);

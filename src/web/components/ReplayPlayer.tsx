@@ -280,7 +280,7 @@ export function ReplayPlayer({
       {/* 4-Zone Tactical Broadcast Grid locked cleanly inside 100dvh (zero outer scroll):
           Left Map | Center Live Arena (Fighter Card + 60 FPS Pixel Art Canvas) | Right Action Log
           PlayInspector slides over the right side inside this locked relative container */}
-      <div className="relative grid min-h-0 flex-1 grid-cols-1 gap-3 overflow-hidden lg:grid-cols-12">
+      <div className="relative grid min-h-0 flex-1 grid-cols-1 grid-rows-[minmax(0,1fr)_minmax(0,2fr)_minmax(0,1fr)] gap-3 overflow-hidden lg:grid-cols-12 lg:grid-rows-1">
         {/* Zone 1: Left Map (Canvas 2D with mini-mascot + subagent dots) */}
         <div className="h-full min-h-0 overflow-hidden lg:col-span-3">
           <MinimapCanvas

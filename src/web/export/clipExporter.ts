@@ -1,8 +1,8 @@
+import { drawTruncatedText } from './canvasText.js';
 import {
   buildPlaybackTimeline,
   formatActionLogLabel,
   groupActionLogEvents,
-  PrivacyShield,
   sanitizeMatchReplay,
   type ActionLogEntry,
   type AgentEvent,
@@ -194,42 +194,14 @@ function resolveMascotId(replay: MatchReplay): AgentMascotId {
   return 'generic';
 }
 
-/**
- * Prepares a privacy-safe replay for video/PNG rendering.
- * Preserves an explicit user-renamed customTitle even when Streamer Mode is ON,
- * while still redacting any secrets, URLs, emails, or file paths inside it.
- */
 function prepareExportReplay(
   replay: MatchReplay,
   streamerMode: boolean,
   customTitle?: string,
 ): MatchReplay {
-  const trimmedCustom = customTitle?.trim();
-  if (!streamerMode) {
-    if (trimmedCustom && trimmedCustom !== replay.title) {
-      return { ...replay, title: trimmedCustom };
-    }
-    return replay;
-  }
-
-  const sanitized = sanitizeMatchReplay(replay);
-  if (!trimmedCustom) {
-    return sanitized;
-  }
-
-  const shield = new PrivacyShield();
-  for (const filePath of replay.files) {
-    shield.aliasPath(filePath);
-  }
-  const safeCustomTitle = shield.redactText(trimmedCustom).replace(/\s+/g, ' ').trim();
-  if (!safeCustomTitle) {
-    return sanitized;
-  }
-
-  return {
-    ...sanitized,
-    title: safeCustomTitle,
-  };
+  if (streamerMode) return sanitizeMatchReplay(replay);
+  const title = customTitle?.trim();
+  return title ? { ...replay, title } : replay;
 }
 
 function buildGroupedExportLog(visibleEvents: AgentEvent[]): ActionLogEntry[] {
@@ -287,7 +259,7 @@ function drawLabelWithCount(params: {
   if (count <= 1) {
     ctx.font = labelFont;
     ctx.fillStyle = labelColor;
-    drawTruncated(ctx, label, x, centerY, maxWidth);
+    drawTruncatedText(ctx, label, x, centerY, maxWidth);
     ctx.restore();
     return;
   }
@@ -396,24 +368,6 @@ function drawRoundedPill(
   ctx.restore();
 }
 
-function drawTruncated(
-  ctx: CanvasRenderingContext2D,
-  text: string,
-  x: number,
-  y: number,
-  maxWidth: number,
-): void {
-  if (maxWidth <= 8) return;
-  if (ctx.measureText(text).width <= maxWidth) {
-    ctx.fillText(text, x, y);
-    return;
-  }
-  let out = text;
-  while (out.length > 2 && ctx.measureText(`${out}…`).width > maxWidth) {
-    out = out.slice(0, -1);
-  }
-  ctx.fillText(`${out}…`, x, y);
-}
 
 function drawLockBadge(
   ctx: CanvasRenderingContext2D,
@@ -644,7 +598,7 @@ function renderHorizontalFighterCard(params: {
   // Clean Model Name
   ctx.fillStyle = '#F8FAFC';
   ctx.font = `700 ${22 * scale}px "Chakra Petch", sans-serif`;
-  drawTruncated(ctx, replay.cleanModelName || replay.model.toUpperCase(), idX, y + 36 * scale, idMaxW);
+  drawTruncatedText(ctx, replay.cleanModelName || replay.model.toUpperCase(), idX, y + 36 * scale, idMaxW);
 
   // Agent label pill
   const agentTag = replay.agentLabel || replay.agent.toUpperCase();
@@ -668,7 +622,7 @@ function renderHorizontalFighterCard(params: {
   // Short match title next to agent tag
   ctx.fillStyle = '#CBD5E1';
   ctx.font = `600 ${12.5 * scale}px "Chakra Petch", sans-serif`;
-  drawTruncated(
+  drawTruncatedText(
     ctx,
     replay.title,
     idX + tagW + 10 * scale,
@@ -791,7 +745,7 @@ function renderVerticalFighterCard(params: {
   ctx.textBaseline = 'alphabetic';
   ctx.fillStyle = '#F8FAFC';
   ctx.font = `700 ${32 * scale}px "Chakra Petch", sans-serif`;
-  drawTruncated(
+  drawTruncatedText(
     ctx,
     replay.cleanModelName || replay.model.toUpperCase(),
     textX,
@@ -803,7 +757,7 @@ function renderVerticalFighterCard(params: {
   ctx.fillStyle = '#CBD5E1';
   ctx.font = `600 ${13.5 * scale}px "Chakra Petch", sans-serif`;
   const subtitle = streamerMode ? `CLUTCHCAST • ${replay.title}` : replay.title;
-  drawTruncated(
+  drawTruncatedText(
     ctx,
     subtitle,
     textX,
@@ -1018,7 +972,7 @@ function renderExportMapPanel(params: {
 
     ctx.fillStyle = '#8B9BB4';
     ctx.font = `600 ${9 * scale}px "JetBrains Mono", monospace`;
-    drawTruncated(ctx, cluster.label, cluster.x + 6 * scale, cluster.y + 12 * scale, cluster.w - 12 * scale);
+    drawTruncatedText(ctx, cluster.label, cluster.x + 6 * scale, cluster.y + 12 * scale, cluster.w - 12 * scale);
   }
 
   // File events & touch states
@@ -1772,21 +1726,22 @@ interface ExportAudioCapture {
   keepAliveOsc: OscillatorNode;
 }
 
-async function tryInitExportAudio(): Promise<ExportAudioCapture | null> {
+function tryInitExportAudio(): ExportAudioCapture | null {
   if (typeof window === 'undefined') return null;
   const AudioCtx =
     window.AudioContext ||
     (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext;
   if (!AudioCtx) return null;
 
+  let audioCtx: AudioContext | undefined;
   try {
-    const audioCtx = new AudioCtx();
+    audioCtx = new AudioCtx();
     if (typeof audioCtx.createMediaStreamDestination !== 'function') {
       void audioCtx.close().catch(() => {});
       return null;
     }
     if (audioCtx.state === 'suspended') {
-      await audioCtx.resume().catch(() => {});
+      void audioCtx.resume().catch(() => {});
     }
     const dest = audioCtx.createMediaStreamDestination();
     if (!dest.stream || dest.stream.getAudioTracks().length === 0) {
@@ -1805,6 +1760,7 @@ async function tryInitExportAudio(): Promise<ExportAudioCapture | null> {
 
     return { audioCtx, dest, keepAliveOsc };
   } catch {
+    void audioCtx?.close().catch(() => {});
     return null;
   }
 }
@@ -1832,13 +1788,13 @@ export async function exportReplayClip(options: ExportClipOptions): Promise<Expo
     requestedEndMs = Math.round(ratioEnd * workingReplay.durationMs);
   }
 
-  // Enforce Privacy Shield before rendering any pixels (preserving sanitized custom title if provided)
+  // Enforce Privacy Shield before rendering any pixels.
   const safeReplay = prepareExportReplay(workingReplay, options.streamerMode, options.customTitle);
   const { width, height } = getExportDimensions(options.aspect, options.resolution);
   const fps = options.fps ?? 30;
   const speed = Math.max(0.5, options.playbackSpeed);
-  const startMs = Math.max(0, Math.min(requestedStartMs, safeReplay.durationMs));
-  const endMs = Math.max(startMs + 500, Math.min(requestedEndMs, safeReplay.durationMs));
+  const startMs = Math.max(0, Math.min(requestedStartMs, safeReplay.durationMs - 500));
+  const endMs = Math.min(safeReplay.durationMs, Math.max(startMs + 500, requestedEndMs));
 
   const canvas = document.createElement('canvas');
   canvas.width = width;
@@ -1856,86 +1812,71 @@ export async function exportReplayClip(options: ExportClipOptions): Promise<Expo
     options.streamerMode,
   );
 
+  if (options.signal?.aborted) throw new Error('Clip export cancelled.');
   const canvasStream = canvas.captureStream(fps);
-  const wantAudio = options.includeAudio !== false;
-  let audioCapture: ExportAudioCapture | null = wantAudio ? await tryInitExportAudio() : null;
-
-  let activeStream: MediaStream = canvasStream;
+  const audioCapture = options.includeAudio === false ? null : tryInitExportAudio();
   let chosenMime = codec.mimeType;
   let chosenExtension = codec.extension;
   let hasAudio = false;
-  let recorder: MediaRecorder | null = null;
-
-  // Attempt combined Video + Synchronized SFX Audio stream first; fall back cleanly to video-only
-  if (audioCapture) {
-    const avCodec = pickAudioVideoCodec();
-    if (avCodec) {
-      try {
-        const combined = new MediaStream([
-          ...canvasStream.getVideoTracks(),
-          ...audioCapture.dest.stream.getAudioTracks(),
-        ]);
-        recorder = new MediaRecorder(combined, {
-          mimeType: avCodec.mimeType,
-          videoBitsPerSecond: options.resolution === '1080p' ? 6_000_000 : 3_500_000,
-          audioBitsPerSecond: 128_000,
-        });
-        activeStream = combined;
-        chosenMime = avCodec.mimeType;
-        chosenExtension = avCodec.extension;
-        hasAudio = true;
-      } catch {
-        recorder = null;
-      }
-    }
-  }
-
-  if (!recorder) {
-    // Graceful fallback to video-only recording
-    if (audioCapture) {
-      try {
-        audioCapture.keepAliveOsc.stop();
-        void audioCapture.audioCtx.close().catch(() => {});
-      } catch {
-        // ignore cleanup errors
-      }
-      audioCapture = null;
-    }
-    recorder = new MediaRecorder(canvasStream, {
-      mimeType: codec.mimeType,
-      videoBitsPerSecond: options.resolution === '1080p' ? 6_000_000 : 3_500_000,
-    });
-    activeStream = canvasStream;
-    chosenMime = codec.mimeType;
-    chosenExtension = codec.extension;
-    hasAudio = false;
-  }
-
-  const chunks: BlobPart[] = [];
-  const activeRecorder = recorder;
-  const stoppedPromise = new Promise<Blob>((resolve, reject) => {
-    activeRecorder.ondataavailable = (ev) => {
-      if (ev.data && ev.data.size > 0) chunks.push(ev.data);
-    };
-    activeRecorder.onerror = () => reject(new Error('Video recording encountered an encoding error.'));
-    activeRecorder.onstop = () => resolve(new Blob(chunks, { type: chosenMime || 'video/webm' }));
-  });
+  let recorder: MediaRecorder | undefined;
+  const videoBitsPerSecond = options.resolution === '1080p' ? 6_000_000 : 3_500_000;
 
   try {
-    activeRecorder.start(200);
+    if (audioCapture) {
+      const avCodec = pickAudioVideoCodec();
+      if (avCodec) {
+        try {
+          recorder = new MediaRecorder(new MediaStream([
+            ...canvasStream.getVideoTracks(),
+            ...audioCapture.dest.stream.getAudioTracks(),
+          ]), {
+            mimeType: avCodec.mimeType,
+            videoBitsPerSecond,
+            audioBitsPerSecond: 128_000,
+          });
+          recorder.start(200);
+          chosenMime = avCodec.mimeType;
+          chosenExtension = avCodec.extension;
+          hasAudio = true;
+        } catch {
+          recorder = undefined;
+        }
+      }
+    }
+
+    if (!recorder) {
+      if (audioCapture) closeExportAudio(audioCapture);
+      recorder = new MediaRecorder(canvasStream, { mimeType: chosenMime, videoBitsPerSecond });
+      recorder.start(200);
+    }
+
+    const activeRecorder = recorder;
+    chosenMime = activeRecorder.mimeType || chosenMime;
+    chosenExtension = chosenMime.startsWith('video/mp4') ? 'mp4' : chosenExtension;
+    const chunks: BlobPart[] = [];
+    let recordingError: Error | undefined;
+    const stopped = new Promise<Blob | Error>((resolve) => {
+      activeRecorder.ondataavailable = (ev) => {
+        if (ev.data?.size) chunks.push(ev.data);
+      };
+      activeRecorder.onerror = () => {
+        recordingError = new Error('Video recording encountered an encoding error.');
+        resolve(recordingError);
+      };
+      activeRecorder.onstop = () => resolve(new Blob(chunks, { type: chosenMime }));
+    });
 
     const realDurationMs = Math.max(1200, (endMs - startMs) / speed);
     const frameIntervalMs = 1000 / fps;
     const totalFrames = Math.ceil(realDurationMs / frameIntervalMs);
 
-    let lastSfxSimTimeMs = startMs - 1;
-    const playedEventIds = new Set<string>();
+    let audioEventIndex = 0;
+    while (audioEventIndex < safeReplay.events.length &&
+           safeReplay.events[audioEventIndex]!.offsetMs < startMs) audioEventIndex += 1;
 
     for (let frame = 0; frame <= totalFrames; frame += 1) {
-      if (options.signal?.aborted) {
-        if (activeRecorder.state !== 'inactive') activeRecorder.stop();
-        throw new Error('Clip export cancelled.');
-      }
+      if (options.signal?.aborted) throw new Error('Clip export cancelled.');
+      if (recordingError) throw recordingError;
 
       const t = totalFrames > 0 ? frame / totalFrames : 1;
       const simTimeMs = startMs + t * (endMs - startMs);
@@ -1944,12 +1885,11 @@ export async function exportReplayClip(options: ExportClipOptions): Promise<Expo
       // Fire synchronized SFX into MediaStreamAudioDestinationNode as events are crossed
       if (audioCapture && hasAudio) {
         let playedThisFrame = 0;
-        for (const ev of safeReplay.events) {
-          if (ev.offsetMs <= lastSfxSimTimeMs || ev.offsetMs > simTimeMs) continue;
-          if (playedEventIds.has(ev.id)) continue;
+        while (audioEventIndex < safeReplay.events.length) {
+          const ev = safeReplay.events[audioEventIndex]!;
+          if (ev.offsetMs > simTimeMs) break;
+          audioEventIndex += 1;
           if (ev.type === 'TOKEN_UPDATE' || ev.type === 'THINKING') continue;
-
-          playedEventIds.add(ev.id);
           if (playedThisFrame < 2) {
             sfxEngine.playIntoDestination(
               audioCapture.dest,
@@ -1960,7 +1900,6 @@ export async function exportReplayClip(options: ExportClipOptions): Promise<Expo
             playedThisFrame += 1;
           }
         }
-        lastSfxSimTimeMs = simTimeMs;
       }
 
       renderExportFrame({
@@ -1982,11 +1921,14 @@ export async function exportReplayClip(options: ExportClipOptions): Promise<Expo
     if (activeRecorder.state !== 'inactive') {
       activeRecorder.stop();
     }
-    const blob = await stoppedPromise;
+    const blob = await stopped;
+    if (options.signal?.aborted) throw new Error('Clip export cancelled.');
+    if (blob instanceof Error) throw blob;
+    if (!blob.size) throw new Error('The browser did not produce a video. Try a PNG snapshot.');
     options.onProgress?.(100);
 
     const aspectSlug = options.aspect === '16:9' ? '16x9' : '9x16';
-    const fileName = `clutchcast-${safeReplay.id.slice(0, 14)}-${aspectSlug}.${chosenExtension}`;
+    const fileName = `clutchcast-${exportMatchSlug(safeReplay.id, options.streamerMode)}-${aspectSlug}.${chosenExtension}`;
 
     return {
       blob,
@@ -1998,21 +1940,29 @@ export async function exportReplayClip(options: ExportClipOptions): Promise<Expo
       hasAudio,
     };
   } finally {
-    for (const track of activeStream.getTracks()) {
-      track.stop();
+    if (recorder && recorder.state !== 'inactive') {
+      try { recorder.stop(); } catch { /* It may already be stopping. */ }
     }
-    for (const track of canvasStream.getTracks()) {
-      track.stop();
+    if (recorder) {
+      recorder.ondataavailable = null;
+      recorder.onerror = null;
+      recorder.onstop = null;
     }
-    if (audioCapture) {
-      try {
-        audioCapture.keepAliveOsc.stop();
-      } catch {
-        // already stopped
-      }
-      void audioCapture.audioCtx.close().catch(() => {});
-    }
+    for (const track of canvasStream.getTracks()) track.stop();
+    if (audioCapture && hasAudio) closeExportAudio(audioCapture);
   }
+}
+
+function closeExportAudio(capture: ExportAudioCapture): void {
+  for (const track of capture.dest.stream.getTracks()) track.stop();
+  try { capture.keepAliveOsc.stop(); } finally {
+    void capture.audioCtx.close().catch(() => {});
+  }
+}
+
+export function exportMatchSlug(id: string, streamerMode: boolean): string {
+  if (streamerMode && !/^(?:(?:match|upload)-[a-f0-9-]{32,36}|demo-[a-z]+-[a-z]+)$/.test(id)) return 'private-match';
+  return id.replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 14) || 'match';
 }
 
 /**

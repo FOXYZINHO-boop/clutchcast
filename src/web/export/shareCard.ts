@@ -1,8 +1,10 @@
+import { drawTruncatedText } from './canvasText.js';
 import {
   formatCleanModelName,
   formatCompactDuration,
   formatHighlightLabel,
-  PrivacyShield,
+  privateMatchTitle,
+  sanitizeMatchReplay,
   type AgentMascotId,
   type HighlightBadgeType,
   type MatchOutcome,
@@ -67,25 +69,6 @@ function formatUsd(cost: number): string {
   if (!Number.isFinite(cost) || cost <= 0) return '$0.00';
   if (cost < 0.01) return `$${cost.toFixed(3)}`;
   return `$${cost.toFixed(2)}`;
-}
-
-function sanitizeCardTitle(
-  rawTitle: string,
-  streamerMode: boolean,
-  files?: readonly string[],
-): string {
-  const trimmed = rawTitle.trim();
-  if (!trimmed) return 'AI CODING MATCH';
-  if (!streamerMode) return trimmed;
-
-  const shield = new PrivacyShield();
-  if (files) {
-    for (const fp of files) {
-      shield.aliasPath(fp);
-    }
-  }
-  const clean = shield.redactText(trimmed).replace(/\s+/g, ' ').trim();
-  return clean || 'PRIVATE MATCH';
 }
 
 function resolveMascotId(agent: string, model: string, explicit?: AgentMascotId): AgentMascotId {
@@ -180,24 +163,6 @@ function drawRoundedRect(
   ctx.restore();
 }
 
-function drawTruncatedLine(
-  ctx: CanvasRenderingContext2D,
-  text: string,
-  x: number,
-  y: number,
-  maxWidth: number,
-): void {
-  if (maxWidth <= 8) return;
-  if (ctx.measureText(text).width <= maxWidth) {
-    ctx.fillText(text, x, y);
-    return;
-  }
-  let out = text;
-  while (out.length > 2 && ctx.measureText(`${out}…`).width > maxWidth) {
-    out = out.slice(0, -1);
-  }
-  ctx.fillText(`${out}…`, x, y);
-}
 
 /**
  * Wraps long titles cleanly up to `maxLines` with ellipsis on the final line
@@ -225,11 +190,7 @@ function drawWrappedTitle(
       current = candidate;
     } else if (!current) {
       // Single ultra-long word
-      let sliced = word;
-      while (sliced.length > 2 && ctx.measureText(`${sliced}…`).width > maxWidth) {
-        sliced = sliced.slice(0, -1);
-      }
-      lines.push(sliced);
+      lines.push(word);
       if (lines.length >= maxLines) break;
     } else {
       lines.push(current);
@@ -248,11 +209,7 @@ function drawWrappedTitle(
 
   lines.slice(0, maxLines).forEach((line, idx) => {
     const ly = y + idx * lineHeight;
-    if (idx === maxLines - 1) {
-      drawTruncatedLine(ctx, line, x, ly, maxWidth);
-    } else {
-      ctx.fillText(line, x, ly);
-    }
+    drawTruncatedText(ctx, line, x, ly, maxWidth);
   });
 
   return Math.min(lines.length, maxLines);
@@ -369,20 +326,23 @@ export function renderSoloShareCard(
   ctx: CanvasRenderingContext2D,
   params: SoloShareCardParams,
 ): void {
-  const { match, customTitle, streamerMode } = params;
+  const { customTitle, streamerMode } = params;
+  const match = streamerMode && isMatchReplay(params.match)
+    ? sanitizeMatchReplay(params.match)
+    : params.match;
   const W = SHARE_CARD_WIDTH;
   const H = SHARE_CARD_HEIGHT;
 
   const mascotId = resolveMascotId(match.agent, match.model, match.mascotId);
   const palette = getMascotPalette(mascotId);
   const accent = outcomeAccent(match.outcome);
-  const cleanModel = match.cleanModelName || formatCleanModelName(match.model);
+  const cleanModel = streamerMode && !match.sanitized && match.source !== 'demo'
+    ? 'AI MODEL'
+    : match.cleanModelName || formatCleanModelName(match.model);
   const agentTag = match.agentLabel || match.agent.toUpperCase();
-  const displayTitle = sanitizeCardTitle(
-    customTitle?.trim() || match.title,
-    streamerMode,
-    isMatchReplay(match) ? match.files : undefined,
-  );
+  const displayTitle = streamerMode
+    ? match.sanitized || match.source === 'demo' ? match.title : privateMatchTitle(match)
+    : customTitle?.trim() || match.title;
 
   // Collect highlight badges (including BIG BUILD if present in replay events)
   const displayBadges: string[] = match.badges.map((b: HighlightBadgeType) =>
@@ -497,7 +457,7 @@ export function renderSoloShareCard(
   ctx.textBaseline = 'alphabetic';
   ctx.fillStyle = '#F8FAFC';
   ctx.font = `700 26px ${FONT_DISPLAY}`;
-  drawTruncatedLine(ctx, cleanModel, pedX + pedW / 2, plateY + 66, pedW - 32);
+  drawTruncatedText(ctx, cleanModel, pedX + pedW / 2, plateY + 66, pedW - 32);
   ctx.restore();
 
   // RIGHT PANEL: Outcome, Identity, Title, Badges & 4 Big Metric Tiles
@@ -615,7 +575,7 @@ export function renderSoloShareCard(
 
     ctx.fillStyle = tile.color;
     ctx.font = `700 34px ${FONT_DISPLAY}`;
-    drawTruncatedLine(ctx, tile.value, tx + 16, tilesY + 94, tileW - 28);
+    drawTruncatedText(ctx, tile.value, tx + 16, tilesY + 94, tileW - 28);
     ctx.restore();
   });
 
@@ -640,7 +600,7 @@ export function renderSoloShareCard(
     ctx.fillText(sm.label, sx, stripY + 24);
     ctx.fillStyle = '#E2E8F0';
     ctx.font = `700 18px ${FONT_MONO}`;
-    drawTruncatedLine(ctx, sm.value, sx, stripY + 48, subColW - 28);
+    drawTruncatedText(ctx, sm.value, sx, stripY + 48, subColW - 28);
     ctx.restore();
   });
 
@@ -695,8 +655,8 @@ function draw1v1SideCard(params: {
   const mascotId = resolveMascotId(side.agent, side.model, side.mascotId);
   const palette = getMascotPalette(mascotId);
   const borderCol = isWinner ? '#10B981' : accentColor;
-  const title = sanitizeCardTitle(side.title, streamerMode);
-  const cleanModel = formatCleanModelName(side.model);
+  const title = streamerMode ? side.privateTitle : side.title;
+  const cleanModel = streamerMode ? side.privateModel : formatCleanModelName(side.model);
 
   drawChamferRect(ctx, x, y, w, h, 16, '#0C1220', borderCol, isWinner ? 2.6 : 1.6);
 
@@ -781,7 +741,7 @@ function draw1v1SideCard(params: {
   ctx.textBaseline = 'alphabetic';
   ctx.fillStyle = '#F8FAFC';
   ctx.font = `700 25px ${FONT_DISPLAY}`;
-  drawTruncatedLine(ctx, cleanModel, infoX, mascotY + 58, infoW);
+  drawTruncatedText(ctx, cleanModel, infoX, mascotY + 58, infoW);
 
   // Match title (wrapped cleanly to 2 lines)
   ctx.fillStyle = '#94A3B8';
@@ -845,9 +805,9 @@ export function renderBattle1v1ShareCard(
   // Center verdict banner pill
   const headline =
     verdict.winner === 'p1'
-      ? `P1 WINS • ${formatCleanModelName(verdict.p1.model)}`
+      ? `P1 WINS • ${streamerMode ? verdict.p1.privateModel : formatCleanModelName(verdict.p1.model)}`
       : verdict.winner === 'p2'
-        ? `P2 WINS • ${formatCleanModelName(verdict.p2.model)}`
+        ? `P2 WINS • ${streamerMode ? verdict.p2.privateModel : formatCleanModelName(verdict.p2.model)}`
         : '1V1 DRAW';
   const headlineColor = verdict.winner === 'draw' ? '#F59E0B' : '#10B981';
   ctx.font = `700 18px ${FONT_DISPLAY}`;
@@ -866,7 +826,7 @@ export function renderBattle1v1ShareCard(
   ctx.fillStyle = headlineColor;
   ctx.textAlign = 'center';
   ctx.textBaseline = 'middle';
-  drawTruncatedLine(ctx, headline, W / 2, headerY + 16, headW - 24);
+  drawTruncatedText(ctx, headline, W / 2, headerY + 16, headW - 24);
   ctx.restore();
 
   if (streamerMode) {
@@ -928,7 +888,7 @@ export function renderBattle1v1ShareCard(
   ctx.fillStyle = '#CBD5E1';
   ctx.font = `600 15px ${FONT_MONO}`;
   ctx.textAlign = 'center';
-  drawTruncatedLine(ctx, verdict.reason, W / 2, reasonY, frameW - 96);
+  drawTruncatedText(ctx, verdict.reason, W / 2, reasonY, frameW - 96);
   ctx.restore();
 
   // Direct Comparison Table (OUTCOME, COST, ERRORS, TIME)

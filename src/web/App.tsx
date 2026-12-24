@@ -26,9 +26,12 @@ import { usePwaInstall } from './hooks/usePwaInstall.js';
 import {
   loadCustomTitles,
   loadFavorites,
+  migrateLocalMatchPrefs,
   saveCustomTitle,
   toggleFavoriteId,
 } from './utils/userPrefs.js';
+
+const NO_CUSTOM_TITLES: Record<string, string> = {};
 
 type HomeTab = 'matches' | 'career';
 
@@ -41,7 +44,7 @@ export function App() {
   const [streamerMode, setStreamerMode] = useState<boolean>(true);
   const [mode, setMode] = useState<'local' | 'demo'>('demo');
   const [serverAvailable, setServerAvailable] = useState<boolean>(() => !isStaticDemoBuild());
-  const [matches, setMatches] = useState<MatchSummary[]>([]);
+  const [matchList, setMatchList] = useState<{ matches: MatchSummary[]; streamer: boolean }>();
   const [loadingList, setLoadingList] = useState<boolean>(true);
   const [homeTab, setHomeTab] = useState<HomeTab>('matches');
   const [selectedMatchId, setSelectedMatchId] = useState<string | null>(null);
@@ -63,6 +66,32 @@ export function App() {
   const quickUploadRef = useRef<HTMLInputElement | null>(null);
   const lastLoadAtRef = useRef<number>(0);
   const pwa = usePwaInstall();
+  const streamerRef = useRef(true);
+  const listRequest = useRef(0);
+  const uploadRequest = useRef(0);
+  const matches = matchList?.streamer === streamerMode ? matchList.matches : [];
+  const visibleTitles = streamerMode ? NO_CUSTOM_TITLES : customTitles;
+
+  useEffect(() => {
+    let disposed = false;
+    void migrateLocalMatchPrefs().then((prefs) => {
+      if (!disposed && prefs) {
+        setCustomTitles(prefs.titles);
+        setFavorites(prefs.favorites);
+      }
+    }).catch(() => {});
+    return () => { disposed = true; };
+  }, []);
+
+  const toggleStreamerMode = () => {
+    streamerRef.current = !streamerRef.current;
+    setStreamerMode(streamerRef.current);
+    setLoadingList(true);
+    setErrorMessage(null);
+    setShareCardTarget(null);
+    setShowBattleSelector(false);
+    setShowLogFolders(false);
+  };
 
   const handleRenameMatch = useCallback((matchId: string, title: string) => {
     setCustomTitles((prev) => saveCustomTitle(matchId, title, prev));
@@ -74,21 +103,21 @@ export function App() {
 
   const loadList = useCallback(
     async (streamer: boolean, options?: { silent?: boolean; rescan?: boolean }) => {
-      if (!options?.silent) {
-        setLoadingList(true);
-      }
+      if (streamer !== streamerRef.current) return;
+      const request = ++listRequest.current;
+      const isCurrent = () => request === listRequest.current && streamer === streamerRef.current;
+      if (!options?.silent) setLoadingList(true);
       try {
         const payload = await fetchMatchList(streamer, { rescan: options?.rescan });
+        if (!isCurrent()) return;
         lastLoadAtRef.current = Date.now();
         setMode(payload.mode);
         setServerAvailable(payload.serverAvailable ?? payload.mode === 'local');
-        setMatches(payload.matches);
-      } catch (err) {
-        setErrorMessage(err instanceof Error ? err.message : 'Failed to load matches');
+        setMatchList({ matches: payload.matches, streamer });
+      } catch {
+        if (isCurrent()) setErrorMessage('Failed to load matches.');
       } finally {
-        if (!options?.silent) {
-          setLoadingList(false);
-        }
+        if (isCurrent()) setLoadingList(false);
       }
     },
     [],
@@ -116,23 +145,24 @@ export function App() {
       setActiveReplay(null);
       return;
     }
-    let cancelled = false;
+    const controller = new AbortController();
+    const current = () => !controller.signal.aborted && streamerRef.current === streamerMode;
     void (async () => {
       try {
-        const replay = await fetchMatchReplay(selectedMatchId, streamerMode);
-        if (!cancelled) {
+        const replay = await fetchMatchReplay(selectedMatchId, streamerMode, controller.signal);
+        if (current()) {
           setActiveReplay(replay);
           setErrorMessage(null);
         }
       } catch (err) {
-        if (!cancelled) {
+        if (current()) {
           setErrorMessage(err instanceof Error ? err.message : 'Failed to load replay');
         }
       }
     })();
 
     return () => {
-      cancelled = true;
+      controller.abort();
     };
   }, [selectedMatchId, streamerMode]);
 
@@ -142,19 +172,20 @@ export function App() {
       setBattleReplays(null);
       return;
     }
-    let cancelled = false;
+    const controller = new AbortController();
+    const current = () => !controller.signal.aborted && streamerRef.current === streamerMode;
     void (async () => {
       try {
         const [p1, p2] = await Promise.all([
-          fetchMatchReplay(battlePair.p1Id, streamerMode),
-          fetchMatchReplay(battlePair.p2Id, streamerMode),
+          fetchMatchReplay(battlePair.p1Id, streamerMode, controller.signal),
+          fetchMatchReplay(battlePair.p2Id, streamerMode, controller.signal),
         ]);
-        if (!cancelled) {
+        if (current()) {
           setBattleReplays({ p1, p2 });
           setErrorMessage(null);
         }
       } catch (err) {
-        if (!cancelled) {
+        if (current()) {
           setErrorMessage(err instanceof Error ? err.message : 'Failed to load 1v1 battle');
           setBattlePair(null);
         }
@@ -162,24 +193,28 @@ export function App() {
     })();
 
     return () => {
-      cancelled = true;
+      controller.abort();
     };
   }, [battlePair, streamerMode]);
 
   const handleUploadFile = useCallback(
     async (file: File) => {
+      const request = ++uploadRequest.current;
+      if (file.size > 25 * 1024 * 1024) throw new Error('Uploaded logs must be 25 MB or smaller.');
       const text = await file.text();
       if (!text.trim()) {
         throw new Error('Selected log file is empty.');
       }
-      const replay = await uploadAgentLog(text, file.name, streamerMode);
-      await loadList(streamerMode);
+      const streamer = streamerRef.current;
+      const replay = await uploadAgentLog(text, file.name, streamer);
+      await loadList(streamerRef.current);
+      if (request !== uploadRequest.current) return;
       setBattlePair(null);
       setActiveReplay(replay);
       setSelectedMatchId(replay.id);
       setErrorMessage(null);
     },
-    [streamerMode, loadList],
+    [loadList],
   );
 
   const handleStartBattle = useCallback((p1Id: string, p2Id: string) => {
@@ -193,8 +228,11 @@ export function App() {
     setSelectedMatchId(id);
   }, []);
 
-  const isPlayerOpen = Boolean(selectedMatchId && activeReplay);
-  const isBattleOpen = Boolean(battlePair && battleReplays);
+  const canDisplay = (replay: MatchReplay) => Boolean(replay.sanitized) === streamerMode;
+  const isPlayerOpen = Boolean(activeReplay && selectedMatchId === activeReplay.id && canDisplay(activeReplay));
+  const isBattleOpen = Boolean(battlePair && battleReplays &&
+    battlePair.p1Id === battleReplays.p1.id && battlePair.p2Id === battleReplays.p2.id &&
+    canDisplay(battleReplays.p1) && canDisplay(battleReplays.p2));
   const isLockedViewport = isPlayerOpen || isBattleOpen;
 
   return (
@@ -226,7 +264,7 @@ export function App() {
                 <div className="font-display flex items-center gap-2 text-lg leading-none font-bold tracking-widest text-[#F8FAFC] uppercase">
                   CLUTCHCAST
                   <span className="border border-[#222B3C] bg-[#0B0E14] px-1.5 py-0.5 text-[10px] text-[#00F0FF]">
-                    v1.0
+                    v1.0.1
                   </span>
                 </div>
                 <div className="font-mono-tech text-[10px] tracking-wider text-[#8B9BB4] uppercase">
@@ -316,7 +354,7 @@ export function App() {
               type="button"
               role="switch"
               aria-checked={streamerMode}
-              onClick={() => setStreamerMode((prev) => !prev)}
+              onClick={toggleStreamerMode}
               className={`chamfer-btn font-display inline-flex items-center gap-2 border px-3.5 py-1.5 text-xs font-bold tracking-widest uppercase transition-all ${
                 streamerMode
                   ? 'border-[#00F0FF] bg-[#00F0FF]/15 text-[#00F0FF] shadow-[0_0_12px_rgba(0,240,255,0.18)]'
@@ -353,8 +391,8 @@ export function App() {
         <Battle1v1View
           p1Replay={battleReplays.p1}
           p2Replay={battleReplays.p2}
-          p1Title={customTitles[battleReplays.p1.id]}
-          p2Title={customTitles[battleReplays.p2.id]}
+          p1Title={visibleTitles[battleReplays.p1.id]}
+          p2Title={visibleTitles[battleReplays.p2.id]}
           streamerMode={streamerMode}
           onOpenShareCard={(verdict) => setShareCardTarget({ mode: '1v1', verdict })}
           onBack={() => setBattlePair(null)}
@@ -363,7 +401,7 @@ export function App() {
         <ReplayPlayer
           replay={activeReplay}
           streamerMode={streamerMode}
-          customTitle={customTitles[activeReplay.id]}
+          customTitle={visibleTitles[activeReplay.id]}
           onRenameMatch={(title) => handleRenameMatch(activeReplay.id, title)}
           onShareCard={(replay, customTitle) =>
             setShareCardTarget({ mode: 'solo', match: replay, customTitle })
@@ -373,17 +411,18 @@ export function App() {
       ) : homeTab === 'career' ? (
         <CareerStatsView
           matches={matches}
-          customTitles={customTitles}
+          customTitles={visibleTitles}
           onSelectMatch={handleSelectMatchFromList}
         />
       ) : (
         <MatchHistory
+          key={streamerMode ? 'private' : 'raw'}
           matches={matches}
           mode={mode}
           serverAvailable={serverAvailable}
           loading={loadingList}
           streamerMode={streamerMode}
-          customTitles={customTitles}
+          customTitles={visibleTitles}
           favorites={favorites}
           onSelectMatch={handleSelectMatchFromList}
           onRenameMatch={handleRenameMatch}
@@ -395,7 +434,7 @@ export function App() {
             setShareCardTarget({
               mode: 'solo',
               match,
-              customTitle: customTitles[match.id],
+              customTitle: visibleTitles[match.id],
             })
           }
         />
@@ -404,7 +443,7 @@ export function App() {
       {showBattleSelector && (
         <Battle1v1SelectorModal
           matches={matches}
-          customTitles={customTitles}
+          customTitles={visibleTitles}
           onStartBattle={handleStartBattle}
           onClose={() => setShowBattleSelector(false)}
         />

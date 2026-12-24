@@ -1,3 +1,4 @@
+import { previewJsonl } from './preview.js';
 import {
   calculateTokenCostUsd,
   detectHighlights,
@@ -388,27 +389,16 @@ export class ClaudeCodeParser implements AgentParser {
     if (fileName && fileName.toLowerCase().endsWith('.jsonl')) {
       return true;
     }
-    const lines = rawContent.split(/\r?\n/).filter((l) => l.trim().length > 0);
-    for (const line of lines.slice(0, 25)) {
-      try {
-        const parsed = JSON.parse(line) as RawClaudeLine;
-        if (
-          parsed &&
-          typeof parsed === 'object' &&
-          (parsed.sessionId ||
-            parsed.type === 'assistant' ||
-            parsed.type === 'user' ||
-            parsed.type === 'file-history-snapshot' ||
-            parsed.type === 'queue-operation' ||
-            parsed.type === 'custom-title' ||
-            parsed.message?.role === 'assistant' ||
-            parsed.message?.role === 'user')
-        ) {
-          return true;
-        }
-      } catch {
-        // Ignore malformed preview line
-      }
+    for (const entry of previewJsonl(rawContent, 25)) {
+      const parsed = entry as RawClaudeLine;
+      if (parsed.sessionId ||
+          parsed.type === 'assistant' ||
+          parsed.type === 'user' ||
+          parsed.type === 'file-history-snapshot' ||
+          parsed.type === 'queue-operation' ||
+          parsed.type === 'custom-title' ||
+          parsed.message?.role === 'assistant' ||
+          parsed.message?.role === 'user') return true;
     }
     return false;
   }

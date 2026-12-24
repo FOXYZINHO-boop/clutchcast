@@ -1,3 +1,4 @@
+import { previewJsonl } from './preview.js';
 import {
   calculateTokenCostUsd,
   detectHighlights,
@@ -303,14 +304,8 @@ export class CodexParser implements AgentParser {
       }
     }
 
-    const lines = trimmed.split(/\r?\n/).filter((l) => l.trim().length > 0);
-    for (const line of lines.slice(0, 12)) {
-      try {
-        const rec = asRecord(JSON.parse(line));
-        if (rec && isCodexObject(rec)) return true;
-      } catch {
-        // Skip corrupt line
-      }
+    for (const rec of previewJsonl(trimmed, 25)) {
+      if (isCodexObject(rec)) return true;
     }
     return false;
   }
@@ -393,6 +388,7 @@ export class CodexParser implements AgentParser {
     let hadOverheatInStreak = false;
     let hadPanicInSession = false;
     let explicitTurnEffort: ReasoningEffort | undefined;
+    let hasTurnContext = false;
     let currentEffort: ReasoningEffort = 'low';
     let latestDecision: string | undefined;
 
@@ -448,11 +444,28 @@ export class CodexParser implements AgentParser {
     const isRecentFail = (): boolean =>
       consecutiveFails > 0 || (lastFailTs > 0 && lastTimestampMs - lastFailTs <= 45_000);
 
+    const beginTurn = (text: string) => {
+      currentTurn += 1;
+      if (!hasTurnContext) explicitTurnEffort = undefined;
+      hasTurnContext = false;
+      currentEffort = explicitTurnEffort ?? 'low';
+      latestDecision = undefined;
+      if (!firstPrompt) firstPrompt = truncate(text, 220);
+    };
+
+    const hasUserEvents = entries.some((entry) => {
+      const payload = asRecord(entry.payload);
+      return entry.type === 'event_msg' && payload?.type === 'user_message' &&
+        Boolean((asString(payload.message) ?? asString(payload.text))?.trim());
+    });
+
     const recordUsageDelta = (delta: TokenUsage, thinkingCharsForStep = 0): void => {
-      const total =
-        delta.input + delta.output + (delta.cacheRead ?? 0) + (delta.cacheWrite ?? 0);
+      const cacheRead = Math.min(delta.input, delta.cacheRead ?? 0);
+      const cacheWrite = Math.min(delta.input - cacheRead, delta.cacheWrite ?? 0);
+      const total = delta.input + delta.output;
       if (total <= 0) return;
-      const costUsd = calculateTokenCostUsd(delta, model);
+      const billed = { ...delta, input: delta.input - cacheRead - cacheWrite, cacheRead, cacheWrite };
+      const costUsd = calculateTokenCostUsd(billed, model);
       stats.inputTokens += delta.input;
       stats.outputTokens += delta.output;
       stats.cacheReadTokens += delta.cacheRead ?? 0;
@@ -476,7 +489,7 @@ export class CodexParser implements AgentParser {
           timestamp: lastTimestampMs,
           turn: Math.max(1, currentTurn),
           summary: `Using tokens (+${Math.round(total / 100) / 10}k)`,
-          tokens: delta,
+          tokens: billed,
           costUsd,
           reasoningEffort: currentEffort,
           cumulativeCostUsd: stats.totalCostUsd,
@@ -484,6 +497,37 @@ export class CodexParser implements AgentParser {
           severity: costUsd >= 0.35 ? 'warning' : 'info',
         });
       }
+    };
+
+    const readUsage = (usage: Record<string, unknown>, legacySeparateReasoning = false): TokenUsage => {
+      const input = asNumber(usage.input_tokens);
+      const output = asNumber(usage.output_tokens);
+      const reasoning = asNumber(usage.reasoning_output_tokens);
+      const separate = typeof usage.total_tokens === 'number'
+        ? reasoning > 0 && usage.total_tokens === input + output + reasoning
+        : legacySeparateReasoning;
+      return {
+        input,
+        output: output + (separate ? reasoning : 0),
+        cacheRead: asNumber(usage.cached_input_tokens),
+        cacheWrite: asNumber(usage.cache_write_input_tokens),
+      };
+    };
+
+    const recordSnapshot = (snap: TokenUsage) => {
+      const delta: TokenUsage = {
+        input: Math.max(0, snap.input - maxSeenUsage.input),
+        output: Math.max(0, snap.output - maxSeenUsage.output),
+        cacheRead: Math.max(0, (snap.cacheRead ?? 0) - (maxSeenUsage.cacheRead ?? 0)),
+        cacheWrite: Math.max(0, (snap.cacheWrite ?? 0) - (maxSeenUsage.cacheWrite ?? 0)),
+      };
+      maxSeenUsage = {
+        input: Math.max(maxSeenUsage.input, snap.input),
+        output: Math.max(maxSeenUsage.output, snap.output),
+        cacheRead: Math.max(maxSeenUsage.cacheRead ?? 0, snap.cacheRead ?? 0),
+        cacheWrite: Math.max(maxSeenUsage.cacheWrite ?? 0, snap.cacheWrite ?? 0),
+      };
+      recordUsageDelta(delta);
     };
 
     const handleToolCall = (callId: string, toolName: string, input: Record<string, unknown>): void => {
@@ -950,45 +994,21 @@ export class CodexParser implements AgentParser {
         const threadUsage = asRecord(payload.thread_token_usage);
         const singleUsage = asRecord(payload.usage);
         if (threadUsage) {
-          const snap: TokenUsage = {
-            input: asNumber(threadUsage.input_tokens),
-            output:
-              asNumber(threadUsage.output_tokens) + asNumber(threadUsage.reasoning_output_tokens),
-            cacheRead: asNumber(threadUsage.cached_input_tokens),
-            cacheWrite: asNumber(threadUsage.cache_write_input_tokens),
-          };
-          const delta: TokenUsage = {
-            input: Math.max(0, snap.input - maxSeenUsage.input),
-            output: Math.max(0, snap.output - maxSeenUsage.output),
-            cacheRead: Math.max(0, (snap.cacheRead ?? 0) - (maxSeenUsage.cacheRead ?? 0)),
-            cacheWrite: Math.max(0, (snap.cacheWrite ?? 0) - (maxSeenUsage.cacheWrite ?? 0)),
-          };
-          maxSeenUsage = {
-            input: Math.max(maxSeenUsage.input, snap.input),
-            output: Math.max(maxSeenUsage.output, snap.output),
-            cacheRead: Math.max(maxSeenUsage.cacheRead ?? 0, snap.cacheRead ?? 0),
-            cacheWrite: Math.max(maxSeenUsage.cacheWrite ?? 0, snap.cacheWrite ?? 0),
-          };
-          recordUsageDelta(delta);
+          recordSnapshot(readUsage(threadUsage, true));
         } else if (singleUsage) {
           const respKey =
             asString(payload.response_id) ??
             `${ts}-${asNumber(singleUsage.input_tokens)}-${asNumber(singleUsage.output_tokens)}`;
           if (!seenTokenKeys.has(respKey)) {
             seenTokenKeys.add(respKey);
-            recordUsageDelta({
-              input: asNumber(singleUsage.input_tokens),
-              output:
-                asNumber(singleUsage.output_tokens) + asNumber(singleUsage.reasoning_output_tokens),
-              cacheRead: asNumber(singleUsage.cached_input_tokens),
-              cacheWrite: asNumber(singleUsage.cache_write_input_tokens),
-            });
+            recordUsageDelta(readUsage(singleUsage, true));
           }
         }
         continue;
       }
 
       if (outerType === 'turn_context') {
+        hasTurnContext = true;
         if (asString(payload.model)) model = asString(payload.model)!;
         if (!cwd && asString(payload.cwd)) cwd = asString(payload.cwd);
         explicitTurnEffort =
@@ -1003,9 +1023,7 @@ export class CodexParser implements AgentParser {
         if (pt === 'user_message') {
           const msg = asString(payload.message) ?? asString(payload.text) ?? '';
           if (msg.trim()) {
-            currentTurn += 1;
-            explicitTurnEffort = undefined;
-            if (!firstPrompt) firstPrompt = truncate(msg, 220);
+            beginTurn(msg);
           }
           continue;
         }
@@ -1066,35 +1084,12 @@ export class CodexParser implements AgentParser {
           const totalUsage = asRecord(info?.total_token_usage);
           const lastUsage = asRecord(info?.last_token_usage);
           if (totalUsage) {
-            const snap: TokenUsage = {
-              input: asNumber(totalUsage.input_tokens),
-              output: asNumber(totalUsage.output_tokens) + asNumber(totalUsage.reasoning_output_tokens),
-              cacheRead: asNumber(totalUsage.cached_input_tokens),
-              cacheWrite: 0,
-            };
-            const delta: TokenUsage = {
-              input: Math.max(0, snap.input - maxSeenUsage.input),
-              output: Math.max(0, snap.output - maxSeenUsage.output),
-              cacheRead: Math.max(0, (snap.cacheRead ?? 0) - (maxSeenUsage.cacheRead ?? 0)),
-              cacheWrite: 0,
-            };
-            maxSeenUsage = {
-              input: Math.max(maxSeenUsage.input, snap.input),
-              output: Math.max(maxSeenUsage.output, snap.output),
-              cacheRead: Math.max(maxSeenUsage.cacheRead ?? 0, snap.cacheRead ?? 0),
-              cacheWrite: 0,
-            };
-            recordUsageDelta(delta);
+            recordSnapshot(readUsage(totalUsage));
           } else if (lastUsage) {
             const key = `${ts}-${asNumber(lastUsage.input_tokens)}-${asNumber(lastUsage.output_tokens)}`;
             if (!seenTokenKeys.has(key)) {
               seenTokenKeys.add(key);
-              recordUsageDelta({
-                input: asNumber(lastUsage.input_tokens),
-                output: asNumber(lastUsage.output_tokens) + asNumber(lastUsage.reasoning_output_tokens),
-                cacheRead: asNumber(lastUsage.cached_input_tokens),
-                cacheWrite: 0,
-              });
+              recordUsageDelta(readUsage(lastUsage));
             }
           }
           continue;
@@ -1118,9 +1113,8 @@ export class CodexParser implements AgentParser {
                   .filter(Boolean)
                   .join(' ')
               : '';
-        if (role === 'user' && text.trim()) {
-          currentTurn += 1;
-          if (!firstPrompt) firstPrompt = truncate(text, 220);
+        if (role === 'user' && text.trim() && !hasUserEvents) {
+          beginTurn(text);
         } else if (role === 'assistant' && text.trim()) {
           stepSequence += 1;
           if (text.trim().length >= 40) {

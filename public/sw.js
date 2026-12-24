@@ -1,4 +1,7 @@
-const CACHE_NAME = 'clutchcast-static-v2';
+const scope = new URL(self.registration.scope);
+const CACHE_PREFIX = 'clutchcast-static:' + scope.pathname + ':';
+const CACHE_NAME = CACHE_PREFIX + '3';
+const INDEX_URL = new URL('index.html', scope).href;
 const PRECACHE_ASSETS = [
   './manifest.webmanifest',
   './icons/icon.svg',
@@ -21,7 +24,7 @@ self.addEventListener('activate', (event) => {
     caches
       .keys()
       .then((keys) =>
-        Promise.all(keys.filter((k) => k !== CACHE_NAME).map((k) => caches.delete(k))),
+        Promise.all(keys.filter((k) => (k.startsWith(CACHE_PREFIX) || k === 'clutchcast-static-v2') && k !== CACHE_NAME).map((k) => caches.delete(k))),
       )
       .then(() => self.clients.claim()),
   );
@@ -34,30 +37,28 @@ self.addEventListener('fetch', (event) => {
   const url = new URL(request.url);
 
   // Strictly bypass all API routes and the service worker script itself — never intercept or cache
-  if (url.pathname.startsWith('/api/') || url.pathname.endsWith('/sw.js')) return;
-
-  // Only handle same-origin HTTP(S) requests
-  if (url.origin !== self.location.origin) return;
-  if (url.protocol !== 'http:' && url.protocol !== 'https:') return;
+  if (url.origin !== scope.origin || !url.pathname.startsWith(scope.pathname)) return;
+  const assetPath = url.pathname.slice(scope.pathname.length);
+  if (assetPath === 'api' || assetPath.startsWith('api/') || assetPath === 'sw.js') return;
 
   const isHtmlNavigation =
     request.mode === 'navigate' ||
-    url.pathname === '/' ||
-    url.pathname.endsWith('/index.html');
+    assetPath === '' ||
+    assetPath === 'index.html';
 
   // Strict network-first for navigation / index.html so rebuilt bundles load immediately
   if (isHtmlNavigation) {
     event.respondWith(
-      fetch(new Request(request, { cache: 'no-cache' }))
+      fetch(request, { cache: 'no-cache' })
         .then((response) => {
           if (response.ok && response.type === 'basic') {
             const copy = response.clone();
-            void caches.open(CACHE_NAME).then((cache) => cache.put('./index.html', copy));
+            event.waitUntil(caches.open(CACHE_NAME).then((cache) => cache.put(INDEX_URL, copy)).catch(() => {}));
           }
           return response;
         })
         .catch(async () => {
-          const cached = await caches.match('./index.html');
+          const cached = await caches.match(INDEX_URL, { cacheName: CACHE_NAME });
           return cached || Response.error();
         }),
     );
@@ -66,22 +67,22 @@ self.addEventListener('fetch', (event) => {
 
   // Immutable hashed Vite assets & icons: cache-first with network fallback
   const isStaticAsset =
-    url.pathname.includes('/assets/') ||
-    url.pathname.includes('/icons/') ||
+    assetPath.startsWith('assets/') ||
+    assetPath.startsWith('icons/') ||
     url.pathname.endsWith('.webmanifest');
 
   if (!isStaticAsset) return;
 
   event.respondWith(
-    caches.match(request).then((cached) => {
-      if (cached && url.pathname.includes('/assets/')) {
+    caches.match(request, { cacheName: CACHE_NAME }).then((cached) => {
+      if (cached && assetPath.startsWith('assets/')) {
         return cached;
       }
       return fetch(request)
         .then((response) => {
           if (response.ok && response.type === 'basic') {
             const copy = response.clone();
-            void caches.open(CACHE_NAME).then((cache) => cache.put(request, copy));
+            event.waitUntil(caches.open(CACHE_NAME).then((cache) => cache.put(request, copy)).catch(() => {}));
           }
           return response;
         })

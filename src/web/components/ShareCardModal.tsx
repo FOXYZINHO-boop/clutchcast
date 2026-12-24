@@ -1,3 +1,4 @@
+import { exportMatchSlug } from '../export/clipExporter.js';
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { Check, Copy, Download, Lock, Share2, ShieldAlert, X } from 'lucide-react';
 import type { MatchReplay, MatchSummary } from '../../core/index.js';
@@ -33,6 +34,9 @@ export function ShareCardModal(props: ShareCardModalProps) {
   const { streamerMode, onClose } = props;
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const canCopy = useMemo(() => isClipboardImageSupported(), []);
+
+  const copiedTimer = useRef<number | undefined>(undefined);
+  useEffect(() => () => window.clearTimeout(copiedTimer.current), []);
 
   const [busy, setBusy] = useState(false);
   const [copied, setCopied] = useState(false);
@@ -102,7 +106,7 @@ export function ShareCardModal(props: ShareCardModalProps) {
 
   const resolveFileName = (): string => {
     if (props.mode === 'solo') {
-      const slug = props.match.id.replace(/[^a-zA-Z0-9-_]/g, '').slice(0, 16) || 'match';
+      const slug = exportMatchSlug(props.match.id, streamerMode);
       return `clutchcast-card-${slug}.png`;
     }
     const p1Slug = props.verdict.p1.agent.replace(/[^a-zA-Z0-9]/g, '').toLowerCase() || 'p1';
@@ -137,7 +141,8 @@ export function ShareCardModal(props: ShareCardModalProps) {
       if (ok) {
         setCopied(true);
         setStatusMessage('Copied 1200×675 PNG image to clipboard.');
-        window.setTimeout(() => setCopied(false), 2_000);
+        window.clearTimeout(copiedTimer.current);
+        copiedTimer.current = window.setTimeout(() => setCopied(false), 2_000);
       } else {
         setError('Clipboard copy was blocked by the browser. Use Download PNG instead.');
       }

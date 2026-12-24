@@ -1,3 +1,5 @@
+import { formatActionLogLabel } from './actionLog.js';
+import { formatCleanModelName } from './models.js';
 import { generateMatchTitle } from './titleGenerator.js';
 import type { AgentEvent, HighlightMoment, MatchReplay } from './types.js';
 
@@ -34,6 +36,13 @@ const GENERIC_DIRS = new Set([
   'server',
   'client',
 ]);
+
+const SAFE_FILE_EXTENSION = /^(?:\.(?:test|spec|d))?\.(?:[cm]?[jt]sx?|jsonl?|css|scss|html|mdx?|py|rb|go|rs|java|kt|swift|cs|cpp|c|h|hpp|sql|sh|ps1|ya?ml|toml|txt|svg|png|env|xml)$/i;
+const PUBLIC_MODEL = /^(?:(?:models|anthropic|openai|google|deepseek|cursor)\/)?(?:claude(?:[-.](?:sonnet|opus|haiku|\d{1,8}))*|gemini(?:[-.](?:flash|lite|pro|ultra|\d{1,8}))*|gpt-\d+(?:\.\d+)?o?(?:-(?:mini|nano|codex|\d{4}-\d{2}-\d{2}))*|o[134](?:-mini)?|(?:codex|cursor|deepseek|antigravity|muse)(?:[-.](?:mini|r1|v3|reasoner|coder|\d{1,8}))*)(?:-(?:latest|preview|high|medium|low|\d{2}-\d{2}))*$/i;
+
+export function privateModelName(model: string): string {
+  return PUBLIC_MODEL.test(model) ? formatCleanModelName(model) : 'AI MODEL';
+}
 
 const SAFE_SUBAGENT_ROLES = new Set(['SEARCH', 'EXPLORE', 'TEST', 'CODE', 'HELPER']);
 
@@ -225,7 +234,8 @@ export class PrivacyShield {
       return alias;
     });
 
-    const { ext } = splitExtension(fileName);
+    const { ext: suffix } = splitExtension(fileName);
+    const ext = SAFE_FILE_EXTENSION.test(suffix) ? suffix.toLowerCase() : '';
     this.fileCounter += 1;
     const isTest = /\.test\.|\.spec\./i.test(ext);
     const aliasedFile = `${isTest ? 'spec' : 'module'}_${pad2(this.fileCounter)}${ext}`;
@@ -369,151 +379,84 @@ export function sanitizeText(input: string): string {
   return shield.redactText(input);
 }
 
+export function privateMatchTitle(match: Pick<MatchReplay, 'id' | 'outcome' | 'badges' | 'stats'>): string {
+  return generateMatchTitle({ ...match, events: [] }, { streamerMode: true });
+}
+
 /**
  * Applies deterministic Privacy Shield masking across an entire MatchReplay.
- * Safe to invoke multiple times (idempotent if already sanitized).
+ * Log text can contain arbitrary source code and credentials, so private replays
+ * build descriptions from event types and numeric telemetry.
  */
 export function sanitizeMatchReplay(replay: MatchReplay): MatchReplay {
-  if (replay.sanitized) {
-    return replay;
-  }
+  if (replay.sanitized) return replay;
 
   const shield = new PrivacyShield();
-
-  // Pre-register all touched files in deterministic order so aliases match everywhere
-  const sanitizedFiles = replay.files.map((filePath) => shield.aliasPath(filePath));
-  for (const event of replay.events) {
-    if (event.filePath) {
-      shield.aliasPath(event.filePath);
-    }
-  }
-
-  const sanitizedEvents: AgentEvent[] = replay.events.map((event) => {
-    const aliasedFilePath = event.filePath ? shield.aliasPath(event.filePath) : undefined;
-    const baseAlias = event.filePath ? shield.getBaseAlias(event.filePath) : undefined;
-    const sanitizedSubagentRole = shield.sanitizeSubagentRole(event.subagentRole);
-    const sanitizedToolName = shield.sanitizeToolName(event.toolName);
-
-    let sanitizedSummary = shield.redactText(event.summary);
-    if (baseAlias) {
-      if (event.type === 'FILE_READ') {
-        sanitizedSummary = `Reading ${baseAlias}`;
-      } else if (event.type === 'FILE_EDIT') {
-        sanitizedSummary = event.diff
-          ? `Writing code (${baseAlias}, +${event.diff.added}/-${event.diff.removed})`
-          : `Writing code (${baseAlias})`;
-      } else if (event.type === 'FILE_CREATE') {
-        sanitizedSummary = event.diff
-          ? `Creating ${baseAlias} (+${event.diff.added})`
-          : `Creating ${baseAlias}`;
-      } else if (event.type === 'FILE_DELETE') {
-        sanitizedSummary = `Removing ${baseAlias}`;
-      }
-    } else if (event.type === 'WEB_SEARCH') {
-      sanitizedSummary = 'Searching web';
-    } else if (event.type === 'MCP_CALL') {
-      sanitizedSummary = 'Using MCP tool';
-    } else if (
-      sanitizedSubagentRole &&
-      event.subagentRole &&
-      sanitizedSubagentRole !== event.subagentRole.trim().toUpperCase()
-    ) {
-      const roleLabel =
-        sanitizedSubagentRole.charAt(0) + sanitizedSubagentRole.slice(1).toLowerCase();
-      if (event.type === 'SUBAGENT_SPAWN') {
-        sanitizedSummary = `Summoned helper (${roleLabel})`;
-      } else if (event.type === 'SUBAGENT_WORK') {
-        sanitizedSummary = `Helper working (${roleLabel})`;
-      } else if (event.type === 'SUBAGENT_RETURN') {
-        sanitizedSummary = `Helper finished (${roleLabel})`;
-      }
-    }
-
-    const sanitizedDiff = event.diff
+  const files = replay.files.map((filePath) => shield.aliasPath(filePath));
+  const isDemo = replay.source === 'demo';
+  const events = replay.events.map((event): AgentEvent => {
+    const filePath = event.filePath ? shield.aliasPath(event.filePath) : undefined;
+    const subagentRole = shield.sanitizeSubagentRole(event.subagentRole);
+    const decision = buildSafeDecisionSummary(event);
+    const testCommand = event.type === 'COMMAND_RUN' && formatActionLogLabel(event) === 'Running tests';
+    const diff = event.diff
       ? {
           added: event.diff.added,
           removed: event.diff.removed,
-          snippet: shield.buildSafeDiffSnippet(
-            aliasedFilePath ?? 'module_01',
-            event.diff.added,
-            event.diff.removed,
-          ),
+          snippet: shield.buildSafeDiffSnippet(filePath ?? 'module_01', event.diff.added, event.diff.removed),
         }
       : undefined;
 
-    let sanitizedDetail: string | undefined;
-    if (event.detail !== undefined) {
-      if (event.type === 'THINKING') {
-        sanitizedDetail = 'Private reasoning step hidden in Streamer Mode.';
-      } else if (event.type === 'WEB_SEARCH') {
-        sanitizedDetail = 'Web search query & URL hidden in Streamer Mode.';
-      } else if (event.type === 'MCP_CALL') {
-        sanitizedDetail = 'External tool arguments hidden in Streamer Mode.';
-      } else {
-        sanitizedDetail = shield.redactText(event.detail);
-      }
-    }
-
-    const sanitizedCommand =
-      event.command !== undefined ? shield.redactText(event.command) : undefined;
-
-    const sanitizedRawError =
-      event.rawError !== undefined ? shield.redactText(event.rawError) : undefined;
-
-    const sanitizedDecision =
-      event.decision !== undefined
-        ? replay.source === 'demo'
-          ? shield.redactText(stripCodeForDecision(event.decision))
-          : buildSafeDecisionSummary(event)
-        : undefined;
-
-    let sanitizedMetadata: Record<string, string | number | boolean> | undefined;
-    if (event.metadata) {
-      sanitizedMetadata = {};
-      for (const [k, v] of Object.entries(event.metadata)) {
-        sanitizedMetadata[k] = typeof v === 'string' ? shield.redactText(v) : v;
-      }
-    }
-
     return {
       ...event,
-      filePath: aliasedFilePath,
-      summary: sanitizedSummary,
-      detail: sanitizedDetail,
-      command: sanitizedCommand,
-      diff: sanitizedDiff,
-      subagentRole: sanitizedSubagentRole,
-      toolName: sanitizedToolName,
-      decision: sanitizedDecision,
-      rawError: sanitizedRawError,
-      metadata: sanitizedMetadata,
+      filePath,
+      subagentRole,
+      diff,
+      summary: isDemo
+        ? shield.redactText(event.summary)
+        : event.type === 'SESSION_END'
+          ? 'Match finished'
+          : event.type === 'THINKING'
+            ? 'Evaluated next move'
+            : formatActionLogLabel({ ...event, subagentRole }),
+      detail: event.detail === undefined
+        ? undefined
+        : isDemo ? shield.redactText(event.detail) : decision,
+      command: event.command === undefined
+        ? undefined
+        : isDemo ? shield.redactText(event.command) : testCommand ? 'Test command' : 'Terminal command',
+      toolName: event.toolName === undefined
+        ? undefined
+        : isDemo
+          ? shield.sanitizeToolName(event.toolName)
+          : event.type === 'WEB_SEARCH' ? 'Web Search' : event.type === 'MCP_CALL' ? 'MCP Tool' : 'Agent Tool',
+      decision: event.decision === undefined
+        ? undefined
+        : isDemo ? shield.redactText(stripCodeForDecision(event.decision)) : decision,
+      rawError: undefined,
+      metadata: event.metadata?.malformedLines === undefined
+        ? undefined
+        : { malformedLines: Number(event.metadata.malformedLines) || 0 },
     };
   });
 
-  const sanitizedHighlights: HighlightMoment[] = replay.highlights.map((h) => ({
-    ...h,
-    title: shield.redactText(h.title),
-    description: shield.redactText(h.description),
+  const highlights: HighlightMoment[] = replay.highlights.map((highlight) => ({
+    ...highlight,
+    title: isDemo ? shield.redactText(highlight.title) : highlight.badge,
+    description: isDemo ? shield.redactText(highlight.description) : highlight.badge,
   }));
 
-  const projectAlias =
-    replay.source === 'demo'
-      ? replay.projectName
-      : `workspace-${replay.id.slice(0, 6).toLowerCase()}`;
-
-  const sanitizedTitle =
-    replay.source === 'demo'
-      ? shield.redactText(replay.title)
-      : generateMatchTitle(replay, { streamerMode: true });
-
+  const model = PUBLIC_MODEL.test(replay.model) ? replay.model : 'Unknown model';
   return {
     ...replay,
-    title: sanitizedTitle,
-    projectName: projectAlias,
+    title: isDemo ? shield.redactText(replay.title) : generateMatchTitle(replay, { streamerMode: true }),
+    projectName: isDemo ? replay.projectName : 'Private workspace',
+    model: isDemo ? replay.model : model,
+    cleanModelName: isDemo ? replay.cleanModelName : privateModelName(replay.model),
     firstPrompt: undefined,
-    files: Array.from(new Set(sanitizedFiles)),
-    events: sanitizedEvents,
-    highlights: sanitizedHighlights,
+    files: Array.from(new Set(files)),
+    events,
+    highlights,
     sanitized: true,
   };
 }

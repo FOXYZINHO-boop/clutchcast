@@ -1,3 +1,4 @@
+import { randomUUID } from 'node:crypto';
 import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
@@ -36,7 +37,13 @@ async function readConfig(): Promise<ClutchCastConfig> {
 async function writeConfig(config: ClutchCastConfig): Promise<void> {
   const cfgPath = getConfigPath();
   await fs.mkdir(path.dirname(cfgPath), { recursive: true });
-  await fs.writeFile(cfgPath, `${JSON.stringify(config, null, 2)}\n`, 'utf8');
+  const temp = cfgPath + '.' + randomUUID() + '.tmp';
+  try {
+    await fs.writeFile(temp, JSON.stringify(config, null, 2) + '\n', 'utf8');
+    await fs.rename(temp, cfgPath);
+  } finally {
+    await fs.unlink(temp).catch(() => {});
+  }
 }
 
 export async function loadCustomFolders(): Promise<string[]> {
@@ -58,7 +65,15 @@ export async function loadCustomFolders(): Promise<string[]> {
   return result;
 }
 
-export async function addCustomFolder(folderPath: string): Promise<string[]> {
+let pendingWrite: Promise<unknown> = Promise.resolve();
+
+function serializeConfigUpdate<T>(update: () => Promise<T>): Promise<T> {
+  const result = pendingWrite.then(update);
+  pendingWrite = result.catch(() => {});
+  return result;
+}
+
+async function addFolder(folderPath: string): Promise<string[]> {
   const trimmed = folderPath.trim();
   if (!trimmed) {
     return loadCustomFolders();
@@ -74,7 +89,7 @@ export async function addCustomFolder(folderPath: string): Promise<string[]> {
   return existing;
 }
 
-export async function removeCustomFolder(folderPath: string): Promise<string[]> {
+async function removeFolder(folderPath: string): Promise<string[]> {
   const trimmed = folderPath.trim();
   const existing = await loadCustomFolders();
   if (!trimmed) return existing;
@@ -86,4 +101,12 @@ export async function removeCustomFolder(folderPath: string): Promise<string[]> 
     await writeConfig({ ...config, customFolders: next });
   }
   return next;
+}
+
+export function addCustomFolder(folderPath: string): Promise<string[]> {
+  return serializeConfigUpdate(() => addFolder(folderPath));
+}
+
+export function removeCustomFolder(folderPath: string): Promise<string[]> {
+  return serializeConfigUpdate(() => removeFolder(folderPath));
 }

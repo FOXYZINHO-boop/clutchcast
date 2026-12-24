@@ -68,7 +68,7 @@ function openUrlInBrowser(url: string): void {
 
 function printHelp(): void {
   console.log(`
-ClutchCast v1.0.0 — Turn AI coding sessions into esports replays
+ClutchCast v1.0.1 — Turn AI coding sessions into esports replays
 
 Usage:
   npx clutchcast [options]
@@ -91,7 +91,7 @@ async function main(): Promise<void> {
     process.exit(0);
   }
   if (args.showVersion) {
-    console.log('clutchcast v1.0.0');
+    console.log('clutchcast v1.0.1');
     process.exit(0);
   }
 
@@ -112,7 +112,7 @@ async function main(): Promise<void> {
     () => {
       console.log('');
       console.log('  ╔══════════════════════════════════════════════════╗');
-      console.log('  ║  CLUTCHCAST v1.0 // TACTICAL BROADCAST SERVER    ║');
+      console.log('  ║  CLUTCHCAST v1.0.1 // TACTICAL BROADCAST SERVER  ║');
       console.log('  ╚══════════════════════════════════════════════════╝');
       console.log(`  Arena URL     : ${url}`);
       console.log(

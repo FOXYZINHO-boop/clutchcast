@@ -1,3 +1,4 @@
+import { previewJsonl } from './preview.js';
 import {
   calculateTokenCostUsd,
   detectHighlights,
@@ -247,14 +248,8 @@ export class GeminiParser implements AgentParser {
       }
     }
 
-    const lines = trimmed.split(/\r?\n/).filter((l) => l.trim().length > 0);
-    for (const line of lines.slice(0, 12)) {
-      try {
-        const rec = asRecord(JSON.parse(line));
-        if (rec && isGeminiJsonlRecord(rec)) return true;
-      } catch {
-        // Skip corrupt line
-      }
+    for (const rec of previewJsonl(trimmed, 25)) {
+      if (isGeminiJsonlRecord(rec)) return true;
     }
     return false;
   }

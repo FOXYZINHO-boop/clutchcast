@@ -145,6 +145,8 @@ export function usePlayback(
     };
   }, []);
 
+  useEffect(() => () => sfxEngine.release(), [replay.id]);
+
   // 60 FPS requestAnimationFrame playback loop
   useEffect(() => {
     if (!isPlaying) {

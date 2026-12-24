@@ -1,3 +1,12 @@
+/// <reference types="vite/client" />
+
+import '@fontsource/chakra-petch/500.css';
+import '@fontsource/chakra-petch/600.css';
+import '@fontsource/chakra-petch/700.css';
+import '@fontsource/jetbrains-mono/400.css';
+import '@fontsource/jetbrains-mono/500.css';
+import '@fontsource/jetbrains-mono/600.css';
+import '@fontsource/jetbrains-mono/700.css';
 import { StrictMode } from 'react';
 import { createRoot } from 'react-dom/client';
 import { App } from './App.js';
@@ -24,7 +33,7 @@ if (
 ) {
   window.addEventListener('load', () => {
     void navigator.serviceWorker
-      .register('./sw.js', { updateViaCache: 'none' })
+      .register(import.meta.env.BASE_URL + 'sw.js', { updateViaCache: 'none' })
       .then((reg) => {
         void reg.update().catch(() => {});
       })

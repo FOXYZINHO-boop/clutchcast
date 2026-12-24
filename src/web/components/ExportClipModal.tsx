@@ -21,6 +21,7 @@ import {
 import {
   detectExportCodecSupport,
   exportReplayClip,
+  exportMatchSlug,
   exportSnapshotPng,
   triggerBlobDownload,
   type ExportAspect,
@@ -87,6 +88,7 @@ export function ExportClipModal({
   const [error, setError] = useState<string | null>(null);
 
   const abortRef = useRef<AbortController | null>(null);
+  useEffect(() => () => abortRef.current?.abort(), []);
 
   // Reset range & selected highlight whenever replay, paced duration, or timelineMode changes
   useEffect(() => {
@@ -187,6 +189,7 @@ export function ExportClipModal({
         onProgress: setProgress,
         signal: controller.signal,
       });
+      if (controller.signal.aborted) return;
       triggerBlobDownload(result.blob, result.fileName);
       const audioNote = result.hasAudio ? 'with SFX audio' : 'video only';
       setStatusMessage(
@@ -213,7 +216,7 @@ export function ExportClipModal({
       });
       const a = document.createElement('a');
       a.href = dataUrl;
-      a.download = `clutchcast-${activeReplay.id.slice(0, 12)}-${aspect === '16:9' ? '16x9' : '9x16'}.png`;
+      a.download = `clutchcast-${exportMatchSlug(activeReplay.id, streamerMode)}-${aspect === '16:9' ? '16x9' : '9x16'}.png`;
       a.click();
       setStatusMessage(`Saved ${aspect} PNG snapshot.`);
     } catch (err) {

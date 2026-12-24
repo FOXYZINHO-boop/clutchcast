@@ -32,6 +32,12 @@ class TacticalSfxEngine {
     }
   }
 
+  public release(): void {
+    const ctx = this.ctx;
+    this.ctx = null;
+    if (ctx && ctx.state !== 'closed') void ctx.close().catch(() => {});
+  }
+
   private getContext(): AudioContext | null {
     if (this.muted) return null;
     this.unlock();

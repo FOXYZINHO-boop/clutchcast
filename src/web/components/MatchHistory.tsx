@@ -452,7 +452,7 @@ export function MatchHistory({
             }`}
           >
             <EyeOff className="h-3.5 w-3.5" />
-            Hide tiny chats{tinyMatchCount > 0 ? ` (${tinyMatchCount} hidden)` : ''}
+            Hide tiny chats{hideTinyChats && tinyMatchCount > 0 ? ` (${tinyMatchCount} hidden)` : ''}
           </button>
         </div>
 

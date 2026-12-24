@@ -283,6 +283,8 @@ export function Battle1v1View({
   const [timelineMode, setTimelineMode] = useState<TimelineMode>('full');
   const [isPlaying, setIsPlaying] = useState(true);
   const [speed, setSpeed] = useState<number>(1);
+  useEffect(() => () => sfxEngine.release(), [p1Replay.id, p2Replay.id]);
+
   const [muted, setMuted] = useState(() => sfxEngine.isMuted());
   const [elapsedMs, setElapsedMs] = useState(0);
   const [showVerdict, setShowVerdict] = useState(false);
@@ -611,7 +613,7 @@ export function Battle1v1View({
       </header>
 
       {/* Center 50% / 50% Split Arena */}
-      <main className="grid min-h-0 flex-1 grid-cols-1 gap-3 overflow-hidden lg:grid-cols-2">
+      <main className="grid min-h-0 flex-1 grid-cols-1 gap-3 overflow-hidden grid-rows-2 lg:grid-cols-2 lg:grid-rows-1">
         <BattleLane
           side="P1"
           accentColor="#00F0FF"

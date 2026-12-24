@@ -236,38 +236,21 @@ export function detectHighlights(
   let burnAnchor: AgentEvent | undefined;
   let burnReason = '';
   let burnCostUsd = 0;
-  let lastBurnIdx = -cfg.tokenBurnCooldownEvents - 1;
-  let lastBurnTotalUsd = 0;
-  let runningUsd = 0;
+  const tokenCount = (event: AgentEvent) => {
+    const tokens = event.tokens;
+    return tokens ? tokens.input + tokens.output + (tokens.cacheRead ?? 0) + (tokens.cacheWrite ?? 0) : 0;
+  };
+  let windowStart = 0;
+  let windowTokens = 0;
+  let windowUsd = 0;
 
-  for (let i = 0; i < spendEvents.length; i += 1) {
-    const current = spendEvents[i];
-    if (!current) continue;
-    runningUsd += current.costUsd ?? 0;
-
-    if (
-      i - lastBurnIdx < cfg.tokenBurnCooldownEvents &&
-      runningUsd - lastBurnTotalUsd < cfg.tokenBurnCooldownUsd
-    ) {
-      continue;
-    }
-
-    let windowTokens = 0;
-    let windowUsd = 0;
-    for (let j = i; j >= 0; j -= 1) {
-      const prev = spendEvents[j];
-      if (!prev) continue;
-      if (current.offsetMs - prev.offsetMs > cfg.tokenBurnWindowMs) {
-        break;
-      }
-      if (prev.tokens) {
-        windowTokens +=
-          prev.tokens.input +
-          prev.tokens.output +
-          (prev.tokens.cacheRead ?? 0) +
-          (prev.tokens.cacheWrite ?? 0);
-      }
-      windowUsd += prev.costUsd ?? 0;
+  for (const current of spendEvents) {
+    windowTokens += tokenCount(current);
+    windowUsd += current.costUsd ?? 0;
+    while (windowStart < spendEvents.length && current.offsetMs - spendEvents[windowStart]!.offsetMs > cfg.tokenBurnWindowMs) {
+      const expired = spendEvents[windowStart++]!;
+      windowTokens -= tokenCount(expired);
+      windowUsd -= expired.costUsd ?? 0;
     }
 
     if (
@@ -277,8 +260,6 @@ export function detectHighlights(
       burnAnchor = current;
       burnCostUsd = Math.round(windowUsd * 100) / 100;
       burnReason = `Spike of ${Math.round(windowTokens / 1000)}k tokens ($${burnCostUsd.toFixed(2)}) in rapid succession.`;
-      lastBurnIdx = i;
-      lastBurnTotalUsd = runningUsd;
       break;
     }
   }

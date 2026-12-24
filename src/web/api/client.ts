@@ -127,7 +127,11 @@ export async function fetchMatchList(
   };
 }
 
-export async function fetchMatchReplay(id: string, streamerMode: boolean): Promise<MatchReplay> {
+export async function fetchMatchReplay(
+  id: string,
+  streamerMode: boolean,
+  signal?: AbortSignal,
+): Promise<MatchReplay> {
   const browserUploaded = browserUploadedReplays.get(id);
   if (browserUploaded) {
     return streamerMode ? sanitizeMatchReplay(browserUploaded) : browserUploaded;
@@ -138,20 +142,22 @@ export async function fetchMatchReplay(id: string, streamerMode: boolean): Promi
     try {
       const res = await fetch(
         `/api/matches/${encodeURIComponent(id)}?streamer=${streamerMode ? 'true' : 'false'}`,
-        { cache: 'no-store' },
+        { cache: 'no-store', signal },
       );
       if (res.ok) {
         return (await res.json()) as MatchReplay;
       }
     } catch {
+      signal?.throwIfAborted();
       serverConfirmed = false;
       // Fallback to static demo lookup
     }
   }
 
+  signal?.throwIfAborted();
   const demo = getDemoMatchById(id);
   if (!demo) {
-    throw new Error(`Replay "${id}" not found.`);
+    throw new Error('Replay not found.');
   }
   return streamerMode ? sanitizeMatchReplay(demo) : demo;
 }
@@ -194,7 +200,7 @@ export async function uploadJsonlLog(
 
   // 100% browser-side auto-detection & parsing for static Web Demo deployments
   const parsed = detectAndParse(rawContent, {
-    id: `upload-${Date.now().toString(36)}`,
+    id: 'upload-' + crypto.randomUUID(),
     fileName,
     source: 'upload',
   });
