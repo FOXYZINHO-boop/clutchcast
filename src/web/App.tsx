@@ -1,0 +1,441 @@
+import { useCallback, useEffect, useRef, useState } from 'react';
+import {
+  Download,
+  Lock,
+  Radio,
+  Shield,
+  ShieldOff,
+  Trophy,
+  Upload,
+} from 'lucide-react';
+import type { Battle1v1Verdict, MatchReplay, MatchSummary } from '../core/index.js';
+import {
+  fetchMatchList,
+  fetchMatchReplay,
+  isStaticDemoBuild,
+  uploadAgentLog,
+} from './api/client.js';
+import { Battle1v1SelectorModal } from './components/Battle1v1SelectorModal.js';
+import { Battle1v1View } from './components/Battle1v1View.js';
+import { CareerStatsView } from './components/CareerStatsView.js';
+import { LogFoldersModal } from './components/LogFoldersModal.js';
+import { MatchHistory } from './components/MatchHistory.js';
+import { ReplayPlayer } from './components/ReplayPlayer.js';
+import { ShareCardModal } from './components/ShareCardModal.js';
+import { usePwaInstall } from './hooks/usePwaInstall.js';
+import {
+  loadCustomTitles,
+  loadFavorites,
+  saveCustomTitle,
+  toggleFavoriteId,
+} from './utils/userPrefs.js';
+
+type HomeTab = 'matches' | 'career';
+
+type ShareCardTarget =
+  | { mode: 'solo'; match: MatchSummary | MatchReplay; customTitle?: string }
+  | { mode: '1v1'; verdict: Battle1v1Verdict };
+
+export function App() {
+  // Privacy Shield (Streamer Mode) MUST be ON by default every time the app opens
+  const [streamerMode, setStreamerMode] = useState<boolean>(true);
+  const [mode, setMode] = useState<'local' | 'demo'>('demo');
+  const [serverAvailable, setServerAvailable] = useState<boolean>(() => !isStaticDemoBuild());
+  const [matches, setMatches] = useState<MatchSummary[]>([]);
+  const [loadingList, setLoadingList] = useState<boolean>(true);
+  const [homeTab, setHomeTab] = useState<HomeTab>('matches');
+  const [selectedMatchId, setSelectedMatchId] = useState<string | null>(null);
+  const [activeReplay, setActiveReplay] = useState<MatchReplay | null>(null);
+  const [battlePair, setBattlePair] = useState<{ p1Id: string; p2Id: string } | null>(null);
+  const [battleReplays, setBattleReplays] = useState<{
+    p1: MatchReplay;
+    p2: MatchReplay;
+  } | null>(null);
+  const [showBattleSelector, setShowBattleSelector] = useState<boolean>(false);
+  const [showLogFolders, setShowLogFolders] = useState<boolean>(false);
+  const [shareCardTarget, setShareCardTarget] = useState<ShareCardTarget | null>(null);
+  const [errorMessage, setErrorMessage] = useState<string | null>(null);
+  const [customTitles, setCustomTitles] = useState<Record<string, string>>(() =>
+    loadCustomTitles(),
+  );
+  const [favorites, setFavorites] = useState<Set<string>>(() => loadFavorites());
+
+  const quickUploadRef = useRef<HTMLInputElement | null>(null);
+  const lastLoadAtRef = useRef<number>(0);
+  const pwa = usePwaInstall();
+
+  const handleRenameMatch = useCallback((matchId: string, title: string) => {
+    setCustomTitles((prev) => saveCustomTitle(matchId, title, prev));
+  }, []);
+
+  const handleToggleFavorite = useCallback((matchId: string) => {
+    setFavorites((prev) => toggleFavoriteId(matchId, prev));
+  }, []);
+
+  const loadList = useCallback(
+    async (streamer: boolean, options?: { silent?: boolean; rescan?: boolean }) => {
+      if (!options?.silent) {
+        setLoadingList(true);
+      }
+      try {
+        const payload = await fetchMatchList(streamer, { rescan: options?.rescan });
+        lastLoadAtRef.current = Date.now();
+        setMode(payload.mode);
+        setServerAvailable(payload.serverAvailable ?? payload.mode === 'local');
+        setMatches(payload.matches);
+      } catch (err) {
+        setErrorMessage(err instanceof Error ? err.message : 'Failed to load matches');
+      } finally {
+        if (!options?.silent) {
+          setLoadingList(false);
+        }
+      }
+    },
+    [],
+  );
+
+  // Reload match list on mount and whenever Streamer Mode toggles
+  useEffect(() => {
+    void loadList(streamerMode);
+  }, [streamerMode, loadList]);
+
+  // Quietly refresh local matches when window regains focus (throttled to >= 4s)
+  useEffect(() => {
+    const onFocus = () => {
+      if (selectedMatchId || battlePair) return;
+      if (Date.now() - lastLoadAtRef.current < 4000) return;
+      void loadList(streamerMode, { silent: true });
+    };
+    window.addEventListener('focus', onFocus);
+    return () => window.removeEventListener('focus', onFocus);
+  }, [streamerMode, loadList, selectedMatchId, battlePair]);
+
+  // Reload currently open solo replay whenever match ID or Streamer Mode toggles
+  useEffect(() => {
+    if (!selectedMatchId) {
+      setActiveReplay(null);
+      return;
+    }
+    let cancelled = false;
+    void (async () => {
+      try {
+        const replay = await fetchMatchReplay(selectedMatchId, streamerMode);
+        if (!cancelled) {
+          setActiveReplay(replay);
+          setErrorMessage(null);
+        }
+      } catch (err) {
+        if (!cancelled) {
+          setErrorMessage(err instanceof Error ? err.message : 'Failed to load replay');
+        }
+      }
+    })();
+
+    return () => {
+      cancelled = true;
+    };
+  }, [selectedMatchId, streamerMode]);
+
+  // Reload BOTH 1v1 battle replays whenever battlePair OR Streamer Mode toggles
+  useEffect(() => {
+    if (!battlePair) {
+      setBattleReplays(null);
+      return;
+    }
+    let cancelled = false;
+    void (async () => {
+      try {
+        const [p1, p2] = await Promise.all([
+          fetchMatchReplay(battlePair.p1Id, streamerMode),
+          fetchMatchReplay(battlePair.p2Id, streamerMode),
+        ]);
+        if (!cancelled) {
+          setBattleReplays({ p1, p2 });
+          setErrorMessage(null);
+        }
+      } catch (err) {
+        if (!cancelled) {
+          setErrorMessage(err instanceof Error ? err.message : 'Failed to load 1v1 battle');
+          setBattlePair(null);
+        }
+      }
+    })();
+
+    return () => {
+      cancelled = true;
+    };
+  }, [battlePair, streamerMode]);
+
+  const handleUploadFile = useCallback(
+    async (file: File) => {
+      const text = await file.text();
+      if (!text.trim()) {
+        throw new Error('Selected log file is empty.');
+      }
+      const replay = await uploadAgentLog(text, file.name, streamerMode);
+      await loadList(streamerMode);
+      setBattlePair(null);
+      setActiveReplay(replay);
+      setSelectedMatchId(replay.id);
+      setErrorMessage(null);
+    },
+    [streamerMode, loadList],
+  );
+
+  const handleStartBattle = useCallback((p1Id: string, p2Id: string) => {
+    setShowBattleSelector(false);
+    setSelectedMatchId(null);
+    setBattlePair({ p1Id, p2Id });
+  }, []);
+
+  const handleSelectMatchFromList = useCallback((id: string) => {
+    setBattlePair(null);
+    setSelectedMatchId(id);
+  }, []);
+
+  const isPlayerOpen = Boolean(selectedMatchId && activeReplay);
+  const isBattleOpen = Boolean(battlePair && battleReplays);
+  const isLockedViewport = isPlayerOpen || isBattleOpen;
+
+  return (
+    <div
+      className={
+        isLockedViewport
+          ? 'flex h-screen h-dvh max-h-dvh flex-col overflow-hidden bg-[#0B0E14] text-[#F8FAFC]'
+          : 'flex min-h-screen flex-col bg-[#0B0E14] text-[#F8FAFC]'
+      }
+    >
+      {/* Persistent Top Broadcast Bar */}
+      <header className="sticky top-0 z-30 shrink-0 border-b border-[#222B3C] bg-[#121722]/95 backdrop-blur-xs">
+        <div className="mx-auto flex max-w-[1600px] flex-wrap items-center justify-between gap-3 px-4 py-2.5">
+          {/* Left: Brand Wordmark + Home Navigation Tabs (MATCHES / CAREER) */}
+          <div className="flex flex-wrap items-center gap-4">
+            <button
+              type="button"
+              onClick={() => {
+                setSelectedMatchId(null);
+                setBattlePair(null);
+                setHomeTab('matches');
+              }}
+              className="flex items-center gap-2.5 text-left"
+            >
+              <div className="chamfer-sm flex h-8 w-8 items-center justify-center border border-[#00F0FF] bg-[#00F0FF]/15 text-[#00F0FF]">
+                <Radio className="h-4 w-4" />
+              </div>
+              <div>
+                <div className="font-display flex items-center gap-2 text-lg leading-none font-bold tracking-widest text-[#F8FAFC] uppercase">
+                  CLUTCHCAST
+                  <span className="border border-[#222B3C] bg-[#0B0E14] px-1.5 py-0.5 text-[10px] text-[#00F0FF]">
+                    v1.0
+                  </span>
+                </div>
+                <div className="font-mono-tech text-[10px] tracking-wider text-[#8B9BB4] uppercase">
+                  AI Coding Esports Replays
+                </div>
+              </div>
+            </button>
+
+            {!isLockedViewport && (
+              <nav aria-label="Main views" className="flex items-center border border-[#222B3C] bg-[#0B0E14]">
+                <button
+                  type="button"
+                  onClick={() => setHomeTab('matches')}
+                  className={`font-display px-3 py-1.5 text-xs font-bold tracking-wider uppercase transition-colors ${
+                    homeTab === 'matches'
+                      ? 'bg-[#00F0FF] text-[#0B0E14]'
+                      : 'text-[#8B9BB4] hover:text-[#F8FAFC]'
+                  }`}
+                >
+                  MATCHES
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setHomeTab('career')}
+                  className={`font-display inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-bold tracking-wider uppercase transition-colors ${
+                    homeTab === 'career'
+                      ? 'bg-[#00F0FF] text-[#0B0E14]'
+                      : 'text-[#8B9BB4] hover:text-[#F8FAFC]'
+                  }`}
+                >
+                  <Trophy className="h-3.5 w-3.5" />
+                  CAREER
+                </button>
+              </nav>
+            )}
+          </div>
+
+          {/* Right Controls: Discrete PRIVATE pill + Install App + Quick Upload + STREAMER MODE */}
+          <div className="flex flex-wrap items-center gap-2.5">
+            {streamerMode && (
+              <span
+                title="Private mode active — paths, secrets, and raw code are masked"
+                className="hidden items-center gap-1 border border-[#00F0FF]/35 bg-[#00F0FF]/10 px-2 py-1 text-[10px] font-bold tracking-widest text-[#00F0FF] uppercase sm:inline-flex"
+              >
+                <Lock className="h-3 w-3" />
+                PRIVATE
+              </span>
+            )}
+
+            {pwa.canInstall && !pwa.isInstalled && (
+              <button
+                type="button"
+                onClick={() => void pwa.promptInstall()}
+                className="chamfer-sm font-display inline-flex items-center gap-1.5 border border-[#10B981]/60 bg-[#10B981]/12 px-2.5 py-1.5 text-xs font-bold tracking-wider text-[#10B981] uppercase transition-colors hover:bg-[#10B981] hover:text-[#0B0E14]"
+              >
+                <Download className="h-3.5 w-3.5" />
+                INSTALL APP
+              </button>
+            )}
+
+            <input
+              ref={quickUploadRef}
+              type="file"
+              accept=".jsonl,.json,application/json,text/plain"
+              className="hidden"
+              onChange={(e) => {
+                const file = e.target.files?.[0];
+                if (file) {
+                  void handleUploadFile(file).catch((err: unknown) => {
+                    setErrorMessage(err instanceof Error ? err.message : 'Upload failed');
+                  });
+                }
+                e.target.value = '';
+              }}
+            />
+
+            <button
+              type="button"
+              onClick={() => quickUploadRef.current?.click()}
+              className="chamfer-sm font-display inline-flex items-center gap-1.5 border border-[#222B3C] bg-[#0B0E14] px-3 py-1.5 text-xs font-bold tracking-wider text-[#8B9BB4] uppercase transition-colors hover:border-[#00F0FF]/60 hover:text-[#F8FAFC]"
+            >
+              <Upload className="h-3.5 w-3.5" />
+              LOAD LOG
+            </button>
+
+            <button
+              type="button"
+              role="switch"
+              aria-checked={streamerMode}
+              onClick={() => setStreamerMode((prev) => !prev)}
+              className={`chamfer-btn font-display inline-flex items-center gap-2 border px-3.5 py-1.5 text-xs font-bold tracking-widest uppercase transition-all ${
+                streamerMode
+                  ? 'border-[#00F0FF] bg-[#00F0FF]/15 text-[#00F0FF] shadow-[0_0_12px_rgba(0,240,255,0.18)]'
+                  : 'border-[#F59E0B] bg-[#F59E0B]/15 text-[#F59E0B]'
+              }`}
+            >
+              {streamerMode ? (
+                <Shield className="h-3.5 w-3.5" />
+              ) : (
+                <ShieldOff className="h-3.5 w-3.5" />
+              )}
+              STREAMER MODE: {streamerMode ? 'ON' : 'OFF'}
+            </button>
+          </div>
+        </div>
+      </header>
+
+      {errorMessage && (
+        <div className="mx-auto mt-3 w-full max-w-7xl shrink-0 px-4">
+          <div className="flex items-center justify-between gap-3 border border-[#FF3B5C] bg-[#FF3B5C]/15 px-4 py-2 text-xs text-[#FF3B5C]">
+            <span>{errorMessage}</span>
+            <button
+              type="button"
+              onClick={() => setErrorMessage(null)}
+              className="font-display text-[10px] font-bold tracking-wider uppercase underline"
+            >
+              Dismiss
+            </button>
+          </div>
+        </div>
+      )}
+
+      {isBattleOpen && battleReplays ? (
+        <Battle1v1View
+          p1Replay={battleReplays.p1}
+          p2Replay={battleReplays.p2}
+          p1Title={customTitles[battleReplays.p1.id]}
+          p2Title={customTitles[battleReplays.p2.id]}
+          streamerMode={streamerMode}
+          onOpenShareCard={(verdict) => setShareCardTarget({ mode: '1v1', verdict })}
+          onBack={() => setBattlePair(null)}
+        />
+      ) : isPlayerOpen && activeReplay ? (
+        <ReplayPlayer
+          replay={activeReplay}
+          streamerMode={streamerMode}
+          customTitle={customTitles[activeReplay.id]}
+          onRenameMatch={(title) => handleRenameMatch(activeReplay.id, title)}
+          onShareCard={(replay, customTitle) =>
+            setShareCardTarget({ mode: 'solo', match: replay, customTitle })
+          }
+          onBack={() => setSelectedMatchId(null)}
+        />
+      ) : homeTab === 'career' ? (
+        <CareerStatsView
+          matches={matches}
+          customTitles={customTitles}
+          onSelectMatch={handleSelectMatchFromList}
+        />
+      ) : (
+        <MatchHistory
+          matches={matches}
+          mode={mode}
+          serverAvailable={serverAvailable}
+          loading={loadingList}
+          streamerMode={streamerMode}
+          customTitles={customTitles}
+          favorites={favorites}
+          onSelectMatch={handleSelectMatchFromList}
+          onRenameMatch={handleRenameMatch}
+          onToggleFavorite={handleToggleFavorite}
+          onUploadFile={handleUploadFile}
+          onOpenBattle1v1={() => setShowBattleSelector(true)}
+          onOpenLogFolders={() => setShowLogFolders(true)}
+          onShareCard={(match) =>
+            setShareCardTarget({
+              mode: 'solo',
+              match,
+              customTitle: customTitles[match.id],
+            })
+          }
+        />
+      )}
+
+      {showBattleSelector && (
+        <Battle1v1SelectorModal
+          matches={matches}
+          customTitles={customTitles}
+          onStartBattle={handleStartBattle}
+          onClose={() => setShowBattleSelector(false)}
+        />
+      )}
+
+      {showLogFolders && (
+        <LogFoldersModal
+          mode={mode}
+          streamerMode={streamerMode}
+          onFoldersChanged={() => loadList(streamerMode, { rescan: true })}
+          onClose={() => setShowLogFolders(false)}
+        />
+      )}
+
+      {shareCardTarget &&
+        (shareCardTarget.mode === 'solo' ? (
+          <ShareCardModal
+            mode="solo"
+            match={shareCardTarget.match}
+            customTitle={shareCardTarget.customTitle}
+            streamerMode={streamerMode}
+            onClose={() => setShareCardTarget(null)}
+          />
+        ) : (
+          <ShareCardModal
+            mode="1v1"
+            verdict={shareCardTarget.verdict}
+            streamerMode={streamerMode}
+            onClose={() => setShareCardTarget(null)}
+          />
+        ))}
+    </div>
+  );
+}

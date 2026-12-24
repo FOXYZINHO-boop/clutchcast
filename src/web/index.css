@@ -1,0 +1,221 @@
+@import "tailwindcss";
+
+:root {
+  --cc-bg: #0b0e14;
+  --cc-panel: #121722;
+  --cc-border: #222b3c;
+  --cc-cyan: #00f0ff;
+  --cc-emerald: #10b981;
+  --cc-crimson: #ff3b5c;
+  --cc-amber: #f59e0b;
+  --cc-text: #f8fafc;
+  --cc-muted: #8b9bb4;
+}
+
+* {
+  box-sizing: border-box;
+}
+
+html,
+body,
+#root {
+  height: 100%;
+  margin: 0;
+  background-color: var(--cc-bg);
+  color: var(--cc-text);
+  font-family: 'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, monospace;
+}
+
+.font-display {
+  font-family: 'Chakra Petch', 'Barlow Condensed', system-ui, sans-serif;
+  font-variant-numeric: tabular-nums;
+}
+
+.font-mono-tech {
+  font-family: 'JetBrains Mono', ui-monospace, SFMono-Regular, monospace;
+  font-variant-numeric: tabular-nums;
+}
+
+.pixel-canvas {
+  image-rendering: pixelated;
+  image-rendering: crisp-edges;
+}
+
+/* 45-degree chamfered tactical HUD panels */
+.chamfer-panel {
+  position: relative;
+  background-color: var(--cc-panel);
+  border: 1px solid var(--cc-border);
+  clip-path: polygon(
+    0 0,
+    calc(100% - 12px) 0,
+    100% 12px,
+    100% 100%,
+    12px 100%,
+    0 calc(100% - 12px)
+  );
+}
+
+.chamfer-panel::after {
+  content: '';
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+  background:
+    linear-gradient(135deg, transparent calc(100% - 17px), var(--cc-border) calc(100% - 17px), var(--cc-border) calc(100% - 15px), transparent calc(100% - 15px)),
+    linear-gradient(-45deg, transparent calc(100% - 17px), var(--cc-border) calc(100% - 17px), var(--cc-border) calc(100% - 15px), transparent calc(100% - 15px));
+}
+
+.chamfer-btn {
+  clip-path: polygon(
+    0 0,
+    calc(100% - 8px) 0,
+    100% 8px,
+    100% 100%,
+    8px 100%,
+    0 calc(100% - 8px)
+  );
+}
+
+.chamfer-sm {
+  clip-path: polygon(
+    0 0,
+    calc(100% - 6px) 0,
+    100% 6px,
+    100% 100%,
+    6px 100%,
+    0 calc(100% - 6px)
+  );
+}
+
+/* Subtle tactical grid backdrop */
+.tactical-grid-bg {
+  background-image:
+    linear-gradient(to right, rgba(139, 155, 180, 0.06) 1px, transparent 1px),
+    linear-gradient(to bottom, rgba(139, 155, 180, 0.06) 1px, transparent 1px);
+  background-size: 28px 28px;
+}
+
+/* Subtle 2-3px screen shake on TEST_FAIL / ERROR / PANIC_DELETE / TOKEN BURN */
+@keyframes cc-shake {
+  0% {
+    transform: translate3d(0, 0, 0);
+  }
+  15% {
+    transform: translate3d(-3px, 1px, 0);
+  }
+  30% {
+    transform: translate3d(3px, -2px, 0);
+  }
+  45% {
+    transform: translate3d(-2px, 2px, 0);
+  }
+  60% {
+    transform: translate3d(2px, -1px, 0);
+  }
+  75% {
+    transform: translate3d(-1px, 1px, 0);
+  }
+  100% {
+    transform: translate3d(0, 0, 0);
+  }
+}
+
+.animate-tactical-shake {
+  animation: cc-shake 340ms cubic-bezier(0.36, 0.07, 0.19, 0.97) both;
+}
+
+/* Diagonal esports highlight banner sweep (~1.5s) */
+@keyframes cc-banner-sweep {
+  0% {
+    opacity: 0;
+    transform: translate3d(-16%, 0, 0) skewX(-12deg) scale(0.96);
+  }
+  12% {
+    opacity: 1;
+    transform: translate3d(0, 0, 0) skewX(-12deg) scale(1);
+  }
+  82% {
+    opacity: 1;
+    transform: translate3d(0, 0, 0) skewX(-12deg) scale(1);
+  }
+  100% {
+    opacity: 0;
+    transform: translate3d(16%, 0, 0) skewX(-12deg) scale(0.98);
+  }
+}
+
+.animate-banner-sweep {
+  animation: cc-banner-sweep 1550ms cubic-bezier(0.22, 1, 0.36, 1) forwards;
+}
+
+@keyframes cc-effort-pulse {
+  0%,
+  100% {
+    opacity: 1;
+    filter: brightness(1.15);
+  }
+  50% {
+    opacity: 0.55;
+    filter: brightness(0.9);
+  }
+}
+
+.animate-effort-max {
+  animation: cc-effort-pulse 680ms ease-in-out infinite;
+}
+
+@keyframes cc-health-danger {
+  0%,
+  100% {
+    opacity: 1;
+    box-shadow: 0 0 12px rgba(255, 59, 92, 0.7);
+  }
+  50% {
+    opacity: 0.65;
+    box-shadow: 0 0 4px rgba(255, 59, 92, 0.25);
+  }
+}
+
+.animate-health-danger {
+  animation: cc-health-danger 720ms ease-in-out infinite;
+}
+
+/* Discrete dark-theme scrollbar for Action Log */
+.action-log-scroll {
+  scrollbar-width: thin;
+  scrollbar-color: #222b3c #0b0e14;
+}
+
+.action-log-scroll::-webkit-scrollbar {
+  width: 5px;
+  height: 5px;
+}
+
+.action-log-scroll::-webkit-scrollbar-track {
+  background: #0b0e14;
+}
+
+.action-log-scroll::-webkit-scrollbar-thumb {
+  background: #222b3c;
+  border-radius: 2px;
+}
+
+.action-log-scroll::-webkit-scrollbar-thumb:hover {
+  background: #33415c;
+}
+
+/* Custom sleek scrollbars */
+::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+::-webkit-scrollbar-track {
+  background: #0b0e14;
+}
+::-webkit-scrollbar-thumb {
+  background: #222b3c;
+}
+::-webkit-scrollbar-thumb:hover {
+  background: #33415c;
+}

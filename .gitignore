@@ -1,0 +1,29 @@
+# Dependencies & build output
+node_modules/
+dist/
+
+# Environment & secrets
+.env
+.env.*
+
+# Real local agent logs & ClutchCast local config
+*.jsonl
+.clutchcast/
+logs/
+sessions/
+transcripts/
+
+# Local QA captures & exported videos
+*.webm
+*.mp4
+qa-*.png
+qa-*.jpg
+
+# System & IDE files
+*.log
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
+*.swp
+*.swo
