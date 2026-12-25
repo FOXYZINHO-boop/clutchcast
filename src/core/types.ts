@@ -30,7 +30,8 @@ export type AgentEventType =
   | 'WEB_SEARCH'
   | 'PANIC_DELETE'
   | 'OVERHEAT'
-  | 'BIG_BUILD_WIN';
+  | 'BIG_BUILD_WIN'
+  | 'USER_PROMPT';
 
 export type HighlightBadgeType = 'ONE-SHOT' | 'TOKEN BURN' | 'LOOP DETECTED' | 'CLUTCH';
 
@@ -77,6 +78,9 @@ export interface AgentEvent {
   reasoningEffort?: ReasoningEffort;
   decision?: string;
   rawError?: string;
+  promptIndex?: number;
+  isFollowUp?: boolean;
+  model?: string;
   metadata?: Record<string, string | number | boolean>;
 }
 
@@ -109,6 +113,8 @@ export interface MatchStats {
   testsFailed: number;
   errors: number;
   retries: number;
+  totalPrompts?: number;
+  followUps?: number;
 }
 
 export interface MatchReplay {
@@ -116,6 +122,7 @@ export interface MatchReplay {
   title: string;
   agent: string;
   model: string;
+  modelsUsed?: string[];
   mascotId: AgentMascotId;
   agentLabel: string;
   cleanModelName: string;
@@ -130,7 +137,11 @@ export interface MatchReplay {
   files: string[];
   events: AgentEvent[];
   firstPrompt?: string;
+  totalPrompts?: number;
+  conversationTitle?: string;
   sanitized?: boolean;
+  liveRevision?: string;
+  liveUntil?: number;
 }
 
 export interface MatchSummary {
@@ -138,6 +149,7 @@ export interface MatchSummary {
   title: string;
   agent: string;
   model: string;
+  modelsUsed?: string[];
   mascotId: AgentMascotId;
   agentLabel: string;
   cleanModelName: string;
@@ -150,16 +162,31 @@ export interface MatchSummary {
   stats: MatchStats;
   eventCount: number;
   totalSubagents?: number;
+  totalPrompts?: number;
+  conversationTitle?: string;
   sanitized?: boolean;
+  liveRevision?: string;
+  liveUntil?: number;
 }
 
 export function toMatchSummary(replay: MatchReplay): MatchSummary {
   const totalSubagents = replay.events.filter((e) => e.type === 'SUBAGENT_SPAWN').length;
+  const totalPrompts =
+    replay.totalPrompts ??
+    replay.stats.totalPrompts ??
+    replay.events.filter((e) => e.type === 'USER_PROMPT').length;
+  const modelsUsed =
+    replay.modelsUsed && replay.modelsUsed.length > 0
+      ? replay.modelsUsed
+      : replay.model
+        ? [replay.model]
+        : undefined;
   return {
     id: replay.id,
     title: replay.title,
     agent: replay.agent,
     model: replay.model,
+    modelsUsed,
     mascotId: replay.mascotId,
     agentLabel: replay.agentLabel,
     cleanModelName: replay.cleanModelName,
@@ -172,6 +199,10 @@ export function toMatchSummary(replay: MatchReplay): MatchSummary {
     stats: replay.stats,
     eventCount: replay.events.length,
     totalSubagents,
+    totalPrompts: totalPrompts > 0 ? totalPrompts : undefined,
+    conversationTitle: replay.sanitized ? undefined : replay.conversationTitle,
     sanitized: replay.sanitized,
+    liveRevision: replay.liveRevision,
+    liveUntil: replay.liveUntil,
   };
 }

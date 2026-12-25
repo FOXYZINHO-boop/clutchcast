@@ -1,3 +1,4 @@
+import { isLiveMatch } from '../../core/liveActivity.js';
 import { isTinyChat, type MatchSummary } from '../../core/index.js';
 
 export type SourceFilter = 'all' | 'local' | 'demo' | 'upload';
@@ -17,12 +18,17 @@ export type TagFilterKey =
   | 'token-burn'
   | 'one-shot'
   | 'favorites';
+export type MatchPeriod = 'all' | 'today' | 'last-7-days';
+
 export type SortOption = 'newest' | 'expensive' | 'longest' | 'chaotic';
 
 export interface MatchFilterState {
   sourceFilter: SourceFilter;
   agentFilter: AgentFilterKey;
   modelFilter: string;
+  projectFilter?: string;
+  periodFilter?: MatchPeriod;
+  minimumTurns?: number;
   activeTags: ReadonlySet<TagFilterKey>;
   searchQuery: string;
   hideTinyChats: boolean;
@@ -32,6 +38,8 @@ export interface MatchFilterState {
 export interface MatchFilterContext {
   customTitles: Readonly<Record<string, string>>;
   favorites: ReadonlySet<string>;
+  streamerMode?: boolean;
+  now?: number;
 }
 
 export const SOURCE_FILTER_KEYS: readonly SourceFilter[] = ['all', 'local', 'demo', 'upload'];
@@ -115,7 +123,8 @@ export function matchesTagFilter(
     case 'token-burn':
       return match.badges.includes('TOKEN BURN');
     case 'one-shot':
-      return match.badges.includes('ONE-SHOT');
+      return match.badges.includes('ONE-SHOT') ||
+        (match.outcome === 'VICTORY' && (match.totalPrompts ?? match.stats.totalPrompts) === 1);
     case 'favorites':
       return favorites.has(match.id);
   }
@@ -125,22 +134,49 @@ export function matchesSearchQuery(
   match: MatchSummary,
   rawQuery: string,
   customTitles: Readonly<Record<string, string>>,
+  streamerMode = true,
 ): boolean {
   const q = rawQuery.trim().toLowerCase();
   if (!q) return true;
 
-  const effectiveTitle = (customTitles[match.id] || match.title).toLowerCase();
+  const effectiveTitle = (
+    customTitles[match.id] ||
+    (!streamerMode && match.conversationTitle ? match.conversationTitle : match.title)
+  ).toLowerCase();
   const haystack = [
     effectiveTitle,
     match.title.toLowerCase(),
+    !streamerMode ? (match.conversationTitle ?? '').toLowerCase() : '',
     (match.agentLabel ?? '').toLowerCase(),
     (match.agent ?? '').toLowerCase(),
     (match.cleanModelName ?? '').toLowerCase(),
     (match.model ?? '').toLowerCase(),
+    ...(match.modelsUsed ?? []).map((m) => m.toLowerCase()),
+    match.projectName.toLowerCase(),
     ...match.badges.map((b) => b.toLowerCase()),
   ].join(' ');
 
   return haystack.includes(q);
+}
+
+export function matchesPeriod(startedAt: string, period: MatchPeriod = 'all', now = Date.now()): boolean {
+  if (period === 'all') return true;
+  const start = Date.parse(startedAt);
+  if (!Number.isFinite(start) || start > now) return false;
+  const boundary = new Date(now);
+  boundary.setHours(0, 0, 0, 0);
+  if (period === 'last-7-days') boundary.setDate(boundary.getDate() - 6);
+  return start >= boundary.getTime();
+}
+
+export function isTinyHistoryMatch(match: MatchSummary, minimumTurns = 1, now = Date.now()): boolean {
+  // Surface a new live session before it has accumulated normal replay activity.
+  return !isLiveMatch(match, now) && (isTinyChat(match) || match.stats.turns < minimumTurns);
+}
+
+export function computeAvailableProjects(matches: readonly MatchSummary[]): string[] {
+  const projects = new Set(matches.map((match) => match.projectName).filter(Boolean));
+  return [...projects].sort((a, b) => a.localeCompare(b, undefined, { numeric: true }));
 }
 
 export function matchesFilters(
@@ -148,21 +184,33 @@ export function matchesFilters(
   state: MatchFilterState,
   ctx: MatchFilterContext,
 ): boolean {
-  if (state.hideTinyChats && isTinyChat(match)) return false;
+  if (state.hideTinyChats && isTinyHistoryMatch(match, state.minimumTurns, ctx.now)) return false;
+  if (state.projectFilter && match.projectName !== state.projectFilter) return false;
+  if (!matchesPeriod(match.startedAt, state.periodFilter, ctx.now)) return false;
   if (state.sourceFilter !== 'all' && match.source !== state.sourceFilter) return false;
   if (!matchesAgentFilter(match, state.agentFilter)) return false;
 
   if (state.modelFilter !== 'all') {
     const targetModel = normalizeModelKey(state.modelFilter);
-    const matchModel = normalizeModelKey(match.cleanModelName || match.model || '');
-    if (matchModel !== targetModel) return false;
+    const exactModel = normalizeModelKey(match.model || 'Unknown model');
+    const cleanModel = normalizeModelKey(match.cleanModelName || '');
+    const usedModels = (match.modelsUsed ?? []).map(normalizeModelKey);
+    if (
+      exactModel !== targetModel &&
+      cleanModel !== targetModel &&
+      !usedModels.includes(targetModel)
+    ) {
+      return false;
+    }
   }
 
   for (const tag of state.activeTags) {
     if (!matchesTagFilter(match, tag, ctx.favorites)) return false;
   }
 
-  if (!matchesSearchQuery(match, state.searchQuery, ctx.customTitles)) return false;
+  if (!matchesSearchQuery(match, state.searchQuery, ctx.customTitles, ctx.streamerMode ?? true)) {
+    return false;
+  }
 
   return true;
 }
@@ -260,8 +308,8 @@ export function computeAgentCounts(
 
 /**
  * Faceted counts for Outcome / Highlight / Favorites tag pills:
- * each count equals the EXACT number of cards displayed when that tag is active
- * alongside all other currently active filters.
+ * each count equals the EXACT number of cards displayed after toggling that tag
+ * while preserving the other active filters.
  */
 export function computeTagCounts(
   matches: readonly MatchSummary[],
@@ -280,7 +328,7 @@ export function computeTagCounts(
 
   for (const tag of TAG_FILTER_KEYS) {
     const nextTags = new Set(state.activeTags);
-    nextTags.add(tag);
+    if (!nextTags.delete(tag)) nextTags.add(tag);
     const probeState: MatchFilterState = { ...state, activeTags: nextTags };
     let n = 0;
     for (const m of matches) {
@@ -295,12 +343,20 @@ export function computeTagCounts(
 export function computeAvailableModels(
   matches: readonly MatchSummary[],
   hideTinyChats: boolean,
+  minimumTurns = 1,
+  now = Date.now(),
 ): string[] {
   const unique = new Set<string>();
   for (const m of matches) {
-    if (hideTinyChats && isTinyChat(m)) continue;
-    const label = (m.cleanModelName || m.model || '').trim();
-    if (label) unique.add(label);
+    if (hideTinyChats && isTinyHistoryMatch(m, minimumTurns, now)) continue;
+    const exactList =
+      m.modelsUsed && m.modelsUsed.length > 0
+        ? m.modelsUsed
+        : [m.model?.trim() || 'Unknown model'];
+    for (const entry of exactList) {
+      const label = entry.trim() || 'Unknown model';
+      unique.add(label);
+    }
   }
   return Array.from(unique).sort((a, b) => a.localeCompare(b));
 }

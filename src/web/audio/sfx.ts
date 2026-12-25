@@ -7,7 +7,11 @@ import type { AgentEventType, HighlightBadgeType } from '../../core/types.js';
  */
 class TacticalSfxEngine {
   private ctx: AudioContext | null = null;
+  private outputGain: GainNode | null = null;
+  private volume = 100;
   private muted = false;
+  private liveAlertsEnabled = false;
+  private releasePending = false;
 
   public isMuted(): boolean {
     return this.muted;
@@ -15,6 +19,21 @@ class TacticalSfxEngine {
 
   public setMuted(muted: boolean): void {
     this.muted = muted;
+    this.applyOutputVolume();
+  }
+
+  public getVolume(): number {
+    return this.volume;
+  }
+
+  public setVolume(percent: number): void {
+    if (!Number.isFinite(percent)) return;
+    this.volume = Math.max(0, Math.min(100, percent));
+    this.applyOutputVolume();
+  }
+
+  private applyOutputVolume(): void {
+    if (this.outputGain) this.outputGain.gain.value = this.muted ? 0 : this.volume / 100;
   }
 
   public unlock(): void {
@@ -23,8 +42,15 @@ class TacticalSfxEngine {
       const AudioCtx =
         window.AudioContext ||
         (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext;
-      if (AudioCtx) {
+      if (!AudioCtx) return;
+      try {
         this.ctx = new AudioCtx();
+        this.outputGain = this.ctx.createGain();
+        this.applyOutputVolume();
+        this.outputGain.connect(this.ctx.destination);
+      } catch {
+        this.closeOutput();
+        return;
       }
     }
     if (this.ctx && this.ctx.state === 'suspended') {
@@ -32,14 +58,29 @@ class TacticalSfxEngine {
     }
   }
 
+  public setLiveAlertsEnabled(enabled: boolean): void {
+    this.liveAlertsEnabled = enabled;
+    if (!enabled && this.releasePending) this.closeOutput();
+  }
+
   public release(): void {
+    if (this.liveAlertsEnabled && this.ctx) {
+      this.releasePending = true;
+      return;
+    }
+    this.closeOutput();
+  }
+
+  private closeOutput(): void {
     const ctx = this.ctx;
+    this.releasePending = false;
     this.ctx = null;
+    this.outputGain = null;
     if (ctx && ctx.state !== 'closed') void ctx.close().catch(() => {});
   }
 
   private getContext(): AudioContext | null {
-    if (this.muted) return null;
+    if (this.muted || this.volume === 0) return null;
     this.unlock();
     return this.ctx;
   }
@@ -164,6 +205,12 @@ class TacticalSfxEngine {
         this.scheduleTone(ctx, dest, 440, 880, 0.12, 'sine', 0.055, 0);
         this.scheduleTone(ctx, dest, 660, 1320, 0.14, 'triangle', 0.045, 0.06);
         break;
+      case 'USER_PROMPT':
+        // Crisp command-reception alert chime (two-note lock-on + bright sparkle)
+        this.scheduleTone(ctx, dest, 659.25, 783.99, 0.075, 'triangle', 0.06, 0);
+        this.scheduleTone(ctx, dest, 987.77, 1046.5, 0.12, 'triangle', 0.065, 0.055);
+        this.scheduleTone(ctx, dest, 1318.51, 1318.51, 0.11, 'sine', 0.04, 0.09);
+        break;
       case 'FILE_READ':
         this.scheduleTone(ctx, dest, 920, 1180, 0.045, 'sine', 0.035);
         break;
@@ -249,14 +296,21 @@ class TacticalSfxEngine {
 
   public playForEvent(type: AgentEventType, highlight?: HighlightBadgeType): void {
     const ctx = this.getContext();
-    if (!ctx) return;
-    this.synthesizeEvent(ctx, ctx.destination, type, highlight);
+    if (!ctx || !this.outputGain) return;
+    this.releasePending = false;
+    this.synthesizeEvent(ctx, this.outputGain, type, highlight);
   }
 
   public playHighlight(badge: HighlightBadgeType): void {
     const ctx = this.getContext();
-    if (!ctx) return;
-    this.synthesizeHighlight(ctx, ctx.destination, badge);
+    if (!ctx || !this.outputGain) return;
+    this.releasePending = false;
+    this.synthesizeHighlight(ctx, this.outputGain, badge);
+  }
+
+  public playLiveAlert(): void {
+    if (this.muted || this.volume === 0 || this.ctx?.state !== 'running' || !this.outputGain) return;
+    this.synthesizeEvent(this.ctx, this.outputGain, 'FILE_READ');
   }
 
   /**

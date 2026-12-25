@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertTriangle,
   Download,
@@ -21,12 +21,13 @@ import {
 import {
   detectExportCodecSupport,
   exportReplayClip,
-  exportMatchSlug,
   exportSnapshotPng,
   triggerBlobDownload,
   type ExportAspect,
   type ExportResolution,
 } from '../export/clipExporter.js';
+import { exportMatchSlug } from '../export/matchSlug.js';
+import type { ClipTrimRange } from '../utils/clipTrim.js';
 
 interface ExportClipModalProps {
   replay: MatchReplay;
@@ -35,6 +36,7 @@ interface ExportClipModalProps {
   timelineMode?: TimelineMode;
   realDurationMs?: number;
   customTitle?: string;
+  trimRange?: ClipTrimRange;
   onClose: () => void;
 }
 
@@ -49,17 +51,18 @@ export function ExportClipModal({
   timelineMode = 'full',
   realDurationMs,
   customTitle,
+  trimRange,
   onClose,
 }: ExportClipModalProps) {
   const codec = useMemo(() => detectExportCodecSupport(), []);
 
   // Defensive safeguard: if an unpaced multi-hour replay is passed directly, apply Smart Pacing
   const defensivePaced = useMemo(() => {
-    if (replay.durationMs > MAX_UNPACED_MODAL_MS) {
+    if (!trimRange && replay.durationMs > MAX_UNPACED_MODAL_MS) {
       return buildPlaybackTimeline(replay, { smartPacing: true, mode: timelineMode });
     }
     return null;
-  }, [replay, timelineMode]);
+  }, [replay, timelineMode, trimRange]);
 
   const activeReplay = defensivePaced ? defensivePaced.replay : replay;
   const originalDurationMs =
@@ -88,7 +91,7 @@ export function ExportClipModal({
   const [error, setError] = useState<string | null>(null);
 
   const abortRef = useRef<AbortController | null>(null);
-  useEffect(() => () => abortRef.current?.abort(), []);
+  useLayoutEffect(() => () => abortRef.current?.abort(), [streamerMode]);
 
   // Reset range & selected highlight whenever replay, paced duration, or timelineMode changes
   useEffect(() => {
@@ -104,6 +107,7 @@ export function ExportClipModal({
   }, [activeReplay.id, activeReplay.durationMs, activeReplay.highlights, timelineMode]);
 
   const resolvedRange = useMemo(() => {
+    if (trimRange) return trimRange;
     if (clipMode === 'highlight' && hasHighlights) {
       const hl =
         activeReplay.highlights.find((h) => h.id === selectedHighlightId) ??
@@ -120,6 +124,7 @@ export function ExportClipModal({
     );
     return { startMs: s, endMs: e };
   }, [
+    trimRange,
     clipMode,
     hasHighlights,
     activeReplay.highlights,
@@ -130,6 +135,7 @@ export function ExportClipModal({
   ]);
 
   const previewOffsetMs = useMemo(() => {
+    if (trimRange) return Math.min(trimRange.endMs, Math.max(trimRange.startMs, currentTimeMs));
     if (clipMode === 'highlight' && hasHighlights) {
       const hl =
         activeReplay.highlights.find((h) => h.id === selectedHighlightId) ??
@@ -141,6 +147,7 @@ export function ExportClipModal({
       ? clampedCurrent
       : Math.round((resolvedRange.startMs + resolvedRange.endMs) / 2);
   }, [
+    trimRange,
     clipMode,
     hasHighlights,
     activeReplay.highlights,
@@ -180,6 +187,7 @@ export function ExportClipModal({
         streamerMode,
         startMs: resolvedRange.startMs,
         endMs: resolvedRange.endMs,
+        trimRange,
         aspect,
         resolution,
         playbackSpeed: speed,
@@ -196,10 +204,14 @@ export function ExportClipModal({
         `Saved ${result.fileName} (${result.width}×${result.height}, ${(result.blob.size / 1024).toFixed(0)} KB, ${audioNote}).`,
       );
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Export failed.');
+      if (!controller.signal.aborted) {
+        setError(err instanceof Error ? err.message : 'Export failed.');
+      }
     } finally {
-      setExporting(false);
-      abortRef.current = null;
+      if (abortRef.current === controller) {
+        setExporting(false);
+        abortRef.current = null;
+      }
     }
   };
 
@@ -293,97 +305,108 @@ export function ExportClipModal({
               </span>
             </div>
 
-            {/* Clip Range Mode */}
-            <div>
-              <div className="font-display mb-1.5 text-[11px] font-bold tracking-wider text-[#8B9BB4] uppercase">
-                Clip Range
-              </div>
-              <div className="grid grid-cols-2 gap-2">
-                <button
-                  type="button"
-                  disabled={!hasHighlights}
-                  onClick={() => setClipMode('highlight')}
-                  className={`chamfer-sm font-display border py-2 text-xs font-bold uppercase ${
-                    clipMode === 'highlight'
-                      ? 'border-[#00F0FF] bg-[#00F0FF]/15 text-[#00F0FF]'
-                      : 'border-[#222B3C] bg-[#0B0E14] text-[#8B9BB4] disabled:opacity-40'
-                  }`}
-                >
-                  Auto Highlight
-                </button>
-                <button
-                  type="button"
-                  onClick={() => setClipMode('custom')}
-                  className={`chamfer-sm font-display border py-2 text-xs font-bold uppercase ${
-                    clipMode === 'custom'
-                      ? 'border-[#00F0FF] bg-[#00F0FF]/15 text-[#00F0FF]'
-                      : 'border-[#222B3C] bg-[#0B0E14] text-[#8B9BB4]'
-                  }`}
-                >
-                  Custom Time
-                </button>
-              </div>
-            </div>
-
-            {clipMode === 'highlight' && hasHighlights ? (
-              <div>
-                <label
-                  htmlFor="cc-highlight-select"
-                  className="font-display mb-1 block text-[11px] font-bold tracking-wider text-[#8B9BB4] uppercase"
-                >
-                  Highlight Moment
-                </label>
-                <select
-                  id="cc-highlight-select"
-                  value={selectedHighlightId}
-                  onChange={(e) => setSelectedHighlightId(e.target.value)}
-                  className="w-full border border-[#222B3C] bg-[#0B0E14] px-3 py-2 text-xs text-[#F8FAFC] focus:border-[#00F0FF] focus:outline-none"
-                >
-                  {activeReplay.highlights.map((hl) => (
-                    <option key={hl.id} value={hl.id}>
-                      {formatHighlightLabel(hl.badge)} — {hl.description} (
-                      {(hl.clipStartMs / 1000).toFixed(1)}s → {(hl.clipEndMs / 1000).toFixed(1)}s)
-                    </option>
-                  ))}
-                </select>
+            {/* Clip range controls */}
+            {trimRange ? (
+              <div className="border border-[#00F0FF]/40 bg-[#00F0FF]/10 px-3 py-2">
+                <p className="font-display font-bold tracking-wider uppercase text-[#00F0FF]">Timeline Trim</p>
+                <p className="font-mono-tech mt-1 text-[#F8FAFC]">
+                  In {(trimRange.startMs / 1000).toFixed(2)}s · Out {(trimRange.endMs / 1000).toFixed(2)}s
+                </p>
               </div>
             ) : (
-              <div className="grid grid-cols-2 gap-3">
+              <>
                 <div>
-                  <label
-                    htmlFor="cc-start-sec"
-                    className="font-display mb-1 block text-[11px] font-bold tracking-wider text-[#8B9BB4] uppercase"
-                  >
-                    Start (sec)
-                  </label>
-                  <input
-                    id="cc-start-sec"
-                    type="number"
-                    min={0}
-                    max={Math.max(0, totalDurationSec - 1)}
-                    value={startSec}
-                    onChange={(e) => setStartSec(Number(e.target.value))}
-                    className="font-mono-tech w-full border border-[#222B3C] bg-[#0B0E14] px-3 py-1.5 text-xs text-[#F8FAFC]"
-                  />
+                  <div className="font-display mb-1.5 text-[11px] font-bold tracking-wider text-[#8B9BB4] uppercase">
+                    Clip Range
+                  </div>
+                  <div className="grid grid-cols-2 gap-2">
+                    <button
+                      type="button"
+                      disabled={!hasHighlights}
+                      onClick={() => setClipMode('highlight')}
+                      className={`chamfer-sm font-display border py-2 text-xs font-bold uppercase ${
+                        clipMode === 'highlight'
+                          ? 'border-[#00F0FF] bg-[#00F0FF]/15 text-[#00F0FF]'
+                          : 'border-[#222B3C] bg-[#0B0E14] text-[#8B9BB4] disabled:opacity-40'
+                      }`}
+                    >
+                      Auto Highlight
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setClipMode('custom')}
+                      className={`chamfer-sm font-display border py-2 text-xs font-bold uppercase ${
+                        clipMode === 'custom'
+                          ? 'border-[#00F0FF] bg-[#00F0FF]/15 text-[#00F0FF]'
+                          : 'border-[#222B3C] bg-[#0B0E14] text-[#8B9BB4]'
+                      }`}
+                    >
+                      Custom Time
+                    </button>
+                  </div>
                 </div>
-                <div>
-                  <label
-                    htmlFor="cc-end-sec"
-                    className="font-display mb-1 block text-[11px] font-bold tracking-wider text-[#8B9BB4] uppercase"
-                  >
-                    End (sec) — max {totalDurationSec}s
-                  </label>
-                  <input
-                    id="cc-end-sec"
-                    type="number"
-                    min={1}
-                    max={totalDurationSec}
-                    value={endSec}
-                    onChange={(e) => setEndSec(Number(e.target.value))}
-                    className="font-mono-tech w-full border border-[#222B3C] bg-[#0B0E14] px-3 py-1.5 text-xs text-[#F8FAFC]"
-                  />
-                </div>
-              </div>
+
+                {clipMode === 'highlight' && hasHighlights ? (
+                  <div>
+                    <label
+                      htmlFor="cc-highlight-select"
+                      className="font-display mb-1 block text-[11px] font-bold tracking-wider text-[#8B9BB4] uppercase"
+                    >
+                      Highlight Moment
+                    </label>
+                    <select
+                      id="cc-highlight-select"
+                      value={selectedHighlightId}
+                      onChange={(e) => setSelectedHighlightId(e.target.value)}
+                      className="w-full border border-[#222B3C] bg-[#0B0E14] px-3 py-2 text-xs text-[#F8FAFC] focus:border-[#00F0FF] focus:outline-none"
+                    >
+                      {activeReplay.highlights.map((hl) => (
+                        <option key={hl.id} value={hl.id}>
+                          {formatHighlightLabel(hl.badge)} — {hl.description} (
+                          {(hl.clipStartMs / 1000).toFixed(1)}s → {(hl.clipEndMs / 1000).toFixed(1)}s)
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+                ) : (
+                  <div className="grid grid-cols-2 gap-3">
+                    <div>
+                      <label
+                        htmlFor="cc-start-sec"
+                        className="font-display mb-1 block text-[11px] font-bold tracking-wider text-[#8B9BB4] uppercase"
+                      >
+                        Start (sec)
+                      </label>
+                      <input
+                        id="cc-start-sec"
+                        type="number"
+                        min={0}
+                        max={Math.max(0, totalDurationSec - 1)}
+                        value={startSec}
+                        onChange={(e) => setStartSec(Number(e.target.value))}
+                        className="font-mono-tech w-full border border-[#222B3C] bg-[#0B0E14] px-3 py-1.5 text-xs text-[#F8FAFC]"
+                      />
+                    </div>
+                    <div>
+                      <label
+                        htmlFor="cc-end-sec"
+                        className="font-display mb-1 block text-[11px] font-bold tracking-wider text-[#8B9BB4] uppercase"
+                      >
+                        End (sec) — max {totalDurationSec}s
+                      </label>
+                      <input
+                        id="cc-end-sec"
+                        type="number"
+                        min={1}
+                        max={totalDurationSec}
+                        value={endSec}
+                        onChange={(e) => setEndSec(Number(e.target.value))}
+                        className="font-mono-tech w-full border border-[#222B3C] bg-[#0B0E14] px-3 py-1.5 text-xs text-[#F8FAFC]"
+                      />
+                    </div>
+                  </div>
+                )}
+              </>
             )}
 
             {/* Aspect Ratio + Resolution + Speed */}
@@ -459,7 +482,9 @@ export function ExportClipModal({
                   ))}
                 </div>
                 <div className="mt-1 text-[10px] text-[#8B9BB4]">
-                  ~{Math.max(1, Math.round((resolvedRange.endMs - resolvedRange.startMs) / 1000 / speed))}s clip
+                  ~{trimRange
+                    ? ((resolvedRange.endMs - resolvedRange.startMs) / 1000 / speed).toFixed(1)
+                    : Math.max(1, Math.round((resolvedRange.endMs - resolvedRange.startMs) / 1000 / speed))}s clip
                 </div>
               </div>
             </div>

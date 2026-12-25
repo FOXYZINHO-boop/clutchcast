@@ -43,7 +43,9 @@ export interface MascotPalette {
   name: string;
   primary: string;
   highlight: string;
+  rimHighlight: string;
   shadow: string;
+  deepShadow: string;
   outline: string;
   accent: string;
   accentBright: string;
@@ -74,8 +76,25 @@ export interface ArenaSubagentState {
   progress: number;
 }
 
+export type ArenaToolSpriteKind =
+  | 'read_search'
+  | 'edit_create'
+  | 'terminal_build'
+  | 'test_validation'
+  | 'web_mcp'
+  | 'reasoning'
+  | 'follow_up_prompt'
+  | 'subagent'
+  | 'delete'
+  | 'panic_delete'
+  | 'overheat'
+  | 'celebrate'
+  | 'highlight'
+  | 'idle';
+
 export type ArenaMascotState =
   | 'SESSION_START'
+  | 'USER_PROMPT'
   | 'IDLE'
   | 'MOVING'
   | 'FILE_READ'
@@ -108,6 +127,7 @@ export interface ArenaTelemetry {
   activeSubagents: ArenaSubagentState[];
   activeFilePath?: string;
   mascotState: ArenaMascotState;
+  toolCategory?: ArenaToolSpriteKind;
   speechBubble?: string;
   mood: MascotMood;
   toolBadge?: string;

@@ -1,11 +1,16 @@
 import { previewJsonl } from './preview.js';
+import { initialTimestamp, parseTimestamp } from './timestamp.js';
+import { isSyntheticMessage } from './message.js';
 import {
   calculateTokenCostUsd,
   detectHighlights,
   estimateReasoningEffort,
+  extractConversationTitle,
   formatHighlightLabel,
   generateMatchTitle,
+  isRealHumanPromptText,
   resolveAgentIdentity,
+  SessionModelTracker,
   stripAbsolutePrefix,
   type AgentEvent,
   type MatchOutcome,
@@ -61,7 +66,6 @@ interface RawClaudeLine {
   content?: string | RawContentBlock[];
   usage?: RawUsage;
   message?: RawMessage;
-  isMeta?: boolean;
   parentToolUseID?: string;
   parent_tool_use_id?: string;
   reasoning_effort?: string;
@@ -117,19 +121,6 @@ const PASS_OUTPUT_RE =
 const LARGE_PANIC_DELETE_LINES = 25;
 const LONG_THINKING_OVERHEAT_CHARS = 1_800;
 const PANIC_RECENT_FAIL_WINDOW_MS = 45_000;
-
-function parseTimestamp(raw: string | number | undefined, fallbackMs: number): number {
-  if (typeof raw === 'number' && Number.isFinite(raw)) {
-    return raw < 1e12 ? Math.round(raw * 1000) : Math.round(raw);
-  }
-  if (typeof raw === 'string' && raw.trim().length > 0) {
-    const parsed = Date.parse(raw);
-    if (!Number.isNaN(parsed)) {
-      return parsed;
-    }
-  }
-  return fallbackMs;
-}
 
 function asRecord(value: unknown): Record<string, unknown> | undefined {
   if (value && typeof value === 'object' && !Array.isArray(value)) {
@@ -413,10 +404,12 @@ export class ClaudeCodeParser implements AgentParser {
     const seenUsageByMessageKey = new Map<string, TokenUsage>();
 
     let sessionId = options.id ?? '';
-    let model = 'claude-sonnet-4';
+    const modelTracker = new SessionModelTracker();
     let cwd: string | undefined;
-    let summaryTitle: string | undefined = options.title;
+    let summaryTitle: string | undefined;
+    let customTitle: string | undefined;
     let firstPrompt: string | undefined;
+    let promptCount = 0;
 
     let currentTurn = 0;
     let eventCounter = 0;
@@ -475,8 +468,10 @@ export class ClaudeCodeParser implements AgentParser {
     };
 
     const pushEvent = (event: Omit<AgentEvent, 'id' | 'offsetMs'>): void => {
+      const activeModel = modelTracker.current();
       rawEvents.push({
         id: nextId(),
+        ...(activeModel && event.model === undefined ? { model: activeModel } : {}),
         ...event,
       });
     };
@@ -513,7 +508,7 @@ export class ClaudeCodeParser implements AgentParser {
         typeof parsed.summary === 'string' &&
         parsed.summary.trim()
       ) {
-        summaryTitle = summaryTitle ?? truncate(parsed.summary, 64);
+        summaryTitle = summaryTitle ?? parsed.summary;
         continue;
       }
       if (
@@ -521,12 +516,17 @@ export class ClaudeCodeParser implements AgentParser {
         typeof parsed.customTitle === 'string' &&
         parsed.customTitle.trim()
       ) {
-        summaryTitle = summaryTitle ?? truncate(parsed.customTitle, 64);
+        customTitle = parsed.customTitle;
         continue;
       }
 
       const fallbackTs = hasExplicitStartTs ? lastTimestampMs + 1_200 : Date.now();
-      const ts = parseTimestamp(parsed.timestamp, fallbackTs);
+      const parsedTs = parseTimestamp(parsed.timestamp, NaN);
+      const ts = Number.isFinite(parsedTs)
+        ? parsedTs
+        : hasExplicitStartTs
+          ? fallbackTs
+          : initialTimestamp(previewJsonl(rawContent, Infinity), (item) => item.type === 'summary' || item.type === 'custom-title' ? undefined : item.timestamp, fallbackTs);
       if (!hasExplicitStartTs) {
         startTimestampMs = ts;
         lastTimestampMs = ts;
@@ -576,9 +576,9 @@ export class ClaudeCodeParser implements AgentParser {
           : undefined);
 
       if (message?.model && typeof message.model === 'string') {
-        model = message.model;
+        modelTracker.record(message.model);
       } else if (parsed.model && typeof parsed.model === 'string') {
-        model = parsed.model;
+        modelTracker.record(parsed.model);
       }
 
       const lineExplicitEffort =
@@ -684,7 +684,7 @@ export class ClaudeCodeParser implements AgentParser {
             estimateReasoningEffort(stepThinkingChars, stepOutputTokens, consecutiveFails);
 
           if (eventTotalTokens > 0) {
-            const costUsd = calculateTokenCostUsd(delta, model);
+            const costUsd = calculateTokenCostUsd(delta, modelTracker.current());
             stats.inputTokens += delta.input;
             stats.outputTokens += delta.output;
             stats.cacheReadTokens += delta.cacheRead ?? 0;
@@ -1192,26 +1192,50 @@ export class ClaudeCodeParser implements AgentParser {
           interrupted = true;
         }
 
-        if (typeof message.content === 'string') {
-          if (!parsed.isMeta && message.content.trim().length > 0) {
-            currentTurn += 1;
-            if (!firstPrompt) {
-              firstPrompt = truncate(message.content, 220);
-            }
+        const recordHumanPrompt = (rawText: string): void => {
+          if (
+            isSyntheticMessage(parsed as Record<string, unknown>) ||
+            isSyntheticMessage(message as Record<string, unknown>) ||
+            !isRealHumanPromptText(rawText)
+          ) return;
+          promptCount += 1;
+          currentTurn += 1;
+          const cleanedPrompt = truncate(rawText, 220);
+          if (!firstPrompt) {
+            firstPrompt = rawText.trim().slice(0, 4_000);
           }
+          pushEvent({
+            type: 'USER_PROMPT',
+            timestamp: lastTimestampMs,
+            turn: currentTurn,
+            promptIndex: promptCount,
+            isFollowUp: promptCount >= 2,
+            summary: promptCount === 1 ? 'Prompt #1' : `Follow-up #${promptCount}`,
+            detail: cleanedPrompt,
+            reasoningEffort: 'low',
+            cumulativeCostUsd: stats.totalCostUsd,
+            cumulativeTokens: stats.totalTokens,
+            severity: 'info',
+          });
+        };
+
+        if (typeof message.content === 'string') {
+          recordHumanPrompt(message.content);
           continue;
         }
 
         const blocks = Array.isArray(message.content) ? message.content : [];
-        let hasUserTextPrompt = false;
+        const hasToolResultBlock = blocks.some(
+          (b) => b && typeof b === 'object' && b.type === 'tool_result',
+        );
+        const userTextParts: string[] = [];
 
         for (const block of blocks) {
           if (!block || typeof block !== 'object') continue;
 
           if (block.type === 'text' && typeof block.text === 'string' && block.text.trim()) {
-            hasUserTextPrompt = true;
-            if (!firstPrompt && !parsed.isMeta) {
-              firstPrompt = truncate(block.text, 220);
+            if (!hasToolResultBlock) {
+              userTextParts.push(block.text.trim());
             }
             continue;
           }
@@ -1401,14 +1425,16 @@ export class ClaudeCodeParser implements AgentParser {
           }
         }
 
-        if (hasUserTextPrompt && !parsed.isMeta) {
-          currentTurn += 1;
+        if (userTextParts.length > 0) {
+          recordHumanPrompt(userTextParts.join('\n'));
         }
       }
     }
 
     stats.turns = Math.max(currentTurn, rawEvents.length > 0 ? 1 : 0);
     stats.filesTouched = seenFiles.size;
+    stats.totalPrompts = promptCount;
+    stats.followUps = Math.max(0, promptCount - 1);
 
     const finalTimestampMs = Math.max(startTimestampMs + 1_000, lastTimestampMs + 1_000);
 
@@ -1539,28 +1565,30 @@ export class ClaudeCodeParser implements AgentParser {
 
     const resolvedId = sessionId || `claude-${startTimestampMs}`;
     const resolvedProject = extractProjectName(cwd, options.projectName);
+    const titleInput = {
+      id: resolvedId,
+      outcome,
+      badges,
+      stats,
+      events: withHighlights,
+      firstPrompt,
+    };
+    const explicitTitle = options.title ?? customTitle ?? summaryTitle;
     const resolvedTitle =
-      summaryTitle ||
-      generateMatchTitle(
-        {
-          id: resolvedId,
-          outcome,
-          badges,
-          stats,
-          events: withHighlights,
-          firstPrompt,
-        },
-        { streamerMode: false },
-      );
+      (explicitTitle && truncate(explicitTitle, 64)) || generateMatchTitle(titleInput, { streamerMode: false });
+    const conversationTitle = extractConversationTitle(explicitTitle, firstPrompt, titleInput);
 
     const files = Array.from(seenFiles).map((f) => stripAbsolutePrefix(f) || f);
-    const identity = resolveAgentIdentity(this.displayName, model);
+    const { primaryModel, modelsUsed } = modelTracker.resolve('Unknown model');
+    const identity = resolveAgentIdentity(this.displayName, primaryModel);
 
     return {
       id: resolvedId,
       title: resolvedTitle,
+      conversationTitle,
       agent: this.displayName,
-      model,
+      model: primaryModel,
+      modelsUsed,
       mascotId: identity.mascotId,
       agentLabel: identity.agentLabel,
       cleanModelName: identity.cleanModelName,
@@ -1573,7 +1601,8 @@ export class ClaudeCodeParser implements AgentParser {
       highlights,
       stats,
       files: Array.from(new Set(files)),
-      firstPrompt,
+      firstPrompt: firstPrompt && truncate(firstPrompt, 220),
+      totalPrompts: promptCount,
       events: withHighlights.map((ev) => ({
         ...ev,
         filePath: ev.filePath ? stripAbsolutePrefix(ev.filePath) || ev.filePath : undefined,

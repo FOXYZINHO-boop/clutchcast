@@ -17,6 +17,7 @@ import {
   type MatchReplay,
   type ReasoningEffort,
 } from '../../core/index.js';
+import { resolveActiveModel } from '../utils/displayHelpers.js';
 
 interface PlayInspectorProps {
   replay: MatchReplay;
@@ -65,9 +66,17 @@ export function PlayInspector({
   const actionLabel = formatActionLogLabel(event);
   const effort: ReasoningEffort = event.reasoningEffort ?? 'low';
   const beforeAfter = extractBeforeAfterContext(replay, event);
-  const decisionText = (event.decision ?? event.detail ?? '').trim();
+  const isUserPrompt = event.type === 'USER_PROMPT';
+  const rawPromptText = !streamerMode && isUserPrompt ? (event.detail ?? '').trim() : '';
+  const decisionText = isUserPrompt
+    ? streamerMode
+      ? 'User prompt hidden while Streamer Mode is ON.'
+      : rawPromptText || 'Human prompt received.'
+    : (event.decision ?? event.detail ?? '').trim();
   const safeDiffSummary = formatSafeDiffSummary(event);
   const turnCost = event.costUsd ?? 0;
+  const activeEventModel = event.model?.trim() ||
+    resolveActiveModel(replay, replay.events.slice(0, replay.events.indexOf(event) + 1));
 
   return (
     <div className="absolute inset-y-0 right-0 z-30 flex w-full max-w-md">
@@ -109,6 +118,15 @@ export function PlayInspector({
           </div>
           <div className="font-display mt-1 text-base font-bold tracking-wide text-[#F8FAFC]">
             {actionLabel}
+          </div>
+          <div className="mt-1 flex items-center gap-1.5 text-[10px] text-[#8B9BB4]">
+            <span>Model:</span>
+            <span
+              title={activeEventModel}
+              className="font-mono-tech truncate font-semibold text-[#CBD5E1]"
+            >
+              {activeEventModel}
+            </span>
           </div>
 
           <div className="mt-2.5 grid grid-cols-2 gap-2 sm:grid-cols-4">
@@ -235,11 +253,11 @@ export function PlayInspector({
           </div>
         )}
 
-        {/* 3. Agent Decision */}
+        {/* 3. Agent Decision / User Prompt */}
         <div className="border border-[#222B3C] bg-[#0B0E14]/90 p-3">
           <div className="font-display mb-1.5 flex items-center gap-1.5 text-[10px] font-bold tracking-widest text-[#8B9BB4] uppercase">
             <Cpu className="h-3 w-3 text-[#00F0FF]" />
-            AGENT DECISION
+            {isUserPrompt ? 'USER PROMPT' : 'AGENT DECISION'}
           </div>
           {decisionText ? (
             <p className="font-mono-tech text-[11.5px] leading-relaxed text-[#E2E8F0]">

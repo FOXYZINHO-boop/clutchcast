@@ -8,7 +8,9 @@ import {
   FilePlus2,
   Flame,
   Globe,
+  MessageSquare,
   Plug,
+  Search,
   Sparkles,
   Terminal,
   Trash2,
@@ -17,16 +19,14 @@ import {
   XCircle,
   Zap,
 } from 'lucide-react';
-import {
-  formatActionLogLabel,
-  groupActionLogEvents,
-  type AgentEvent,
-} from '../../core/index.js';
+import { formatActionLogLabel, groupActionLogEvents, type AgentEvent } from '../../core/index.js';
+import { searchReplayEvents } from '../utils/playerNavigation.js';
 
 export { formatActionLogLabel };
 
 interface KillfeedProps {
   events: AgentEvent[];
+  searchableEvents?: AgentEvent[];
   activeEventId?: string;
   isPlaying: boolean;
   onSelectEvent: (offsetMs: number) => void;
@@ -76,6 +76,8 @@ function iconForEvent(ev: AgentEvent) {
       return <AlertTriangle className="h-3.5 w-3.5 shrink-0 text-[#FF3B5C]" />;
     case 'TOKEN_UPDATE':
       return <Flame className="h-3.5 w-3.5 shrink-0 text-[#F59E0B]" />;
+    case 'USER_PROMPT':
+      return <MessageSquare className="h-3.5 w-3.5 shrink-0 text-[#00F0FF]" />;
     case 'HIGHLIGHT':
       return ev.highlight === 'TOKEN BURN' ? (
         <Flame className="h-3.5 w-3.5 shrink-0 text-[#FF3B5C]" />
@@ -109,6 +111,8 @@ function accentBorderForEvent(ev: AgentEvent): string {
       return 'border-l-[#A78BFA] bg-[#A78BFA]/8';
     case 'FILE_DELETE':
       return 'border-l-[#F59E0B]';
+    case 'USER_PROMPT':
+      return 'border-l-[#00F0FF] bg-[#00F0FF]/10';
     case 'HIGHLIGHT':
       return ev.highlight === 'TOKEN BURN'
         ? 'border-l-[#FF3B5C] bg-[#FF3B5C]/15'
@@ -122,6 +126,7 @@ function accentBorderForEvent(ev: AgentEvent): string {
 
 export function Killfeed({
   events,
+  searchableEvents = events,
   activeEventId,
   isPlaying,
   onSelectEvent,
@@ -131,8 +136,23 @@ export function Killfeed({
   const programmaticScrollRef = useRef<boolean>(false);
   const programmaticTimerRef = useRef<number | null>(null);
   const [autoScrollPaused, setAutoScrollPaused] = useState<boolean>(false);
+  const [query, setQuery] = useState('');
 
-  const entries = useMemo(() => groupActionLogEvents(events), [events]);
+  const searching = query.trim().length > 0;
+  const entries = useMemo(
+    () =>
+      searching
+        ? searchReplayEvents(searchableEvents, query).map((event) => ({
+            id: event.id,
+            event,
+            label: formatActionLogLabel(event),
+            count: 1,
+            offsetMs: event.offsetMs,
+            eventIds: [event.id],
+          }))
+        : groupActionLogEvents(events),
+    [events, query, searchableEvents, searching],
+  );
   const latestEntry = entries[entries.length - 1];
   const latestSignature = latestEntry
     ? `${entries.length}:${latestEntry.id}:${latestEntry.count}`
@@ -155,7 +175,7 @@ export function Killfeed({
 
   // Auto-scroll smoothly during Play unless the user scrolled up manually
   useEffect(() => {
-    if (!isPlaying || autoScrollPaused) return;
+    if (searching || !isPlaying || autoScrollPaused) return;
     const el = listRef.current;
     if (!el) return;
 
@@ -168,7 +188,11 @@ export function Killfeed({
       programmaticScrollRef.current = false;
       programmaticTimerRef.current = null;
     }, 80);
-  }, [latestSignature, isPlaying, autoScrollPaused]);
+  }, [latestSignature, isPlaying, autoScrollPaused, searching]);
+
+  useEffect(() => {
+    if (searching && listRef.current) listRef.current.scrollTop = 0;
+  }, [query, searching]);
 
   const handleScroll = () => {
     const el = listRef.current;
@@ -216,6 +240,17 @@ export function Killfeed({
         </div>
         <span className="font-mono-tech text-[10px] text-[#8B9BB4]">{entries.length}</span>
       </header>
+      <label className="flex min-w-0 shrink-0 items-center gap-1.5 border-b border-[#222B3C] px-2 py-1.5 text-[#8B9BB4]">
+        <Search className="h-3.5 w-3.5 shrink-0" />
+        <input
+          type="search"
+          aria-label="Search Action Log"
+          placeholder="Search actions…"
+          value={query}
+          onChange={(event) => setQuery(event.currentTarget.value)}
+          className="w-full min-w-0 border border-[#222B3C] bg-[#0B0E14] px-2 py-0.5 text-[11px] text-[#F8FAFC] outline-none focus:border-[#00F0FF]"
+        />
+      </label>
 
       <div className="relative flex min-h-0 flex-1 flex-col overflow-hidden">
         <div
@@ -225,47 +260,68 @@ export function Killfeed({
         >
           {entries.length === 0 ? (
             <div className="flex h-full items-center justify-center text-xs text-[#8B9BB4]">
-              Waiting for first move…
+              {searching ? 'No matching actions.' : 'Waiting for first move…'}
             </div>
           ) : (
             entries.map((entry) => {
               const isActive = Boolean(activeEventId && entry.eventIds.includes(activeEventId));
               return (
-                <button
-                  key={entry.id}
-                  type="button"
-                  onClick={() => {
-                    if (onInspectEvent) {
-                      onInspectEvent(entry.event);
-                    } else {
-                      onSelectEvent(entry.offsetMs);
-                    }
-                  }}
-                  title="Click to inspect play"
-                  className={`flex w-full items-center gap-2 border border-l-2 border-[#222B3C]/80 px-2.5 py-1.5 text-left transition-colors hover:border-[#00F0FF]/50 hover:bg-[#192130] ${accentBorderForEvent(entry.event)} ${
-                    isActive ? 'ring-1 ring-[#00F0FF]/70' : 'bg-[#0B0E14]/70'
-                  }`}
-                >
-                  {iconForEvent(entry.event)}
-                  <span className="font-mono-tech flex min-w-0 flex-1 items-center gap-1.5 text-[11px] font-medium text-[#F8FAFC]">
-                    <span className="truncate">{entry.label}</span>
-                    {entry.count > 1 && (
-                      <span className="font-display shrink-0 border border-[#00F0FF]/40 bg-[#00F0FF]/12 px-1 py-0 text-[10px] font-bold text-[#00F0FF]">
-                        ×{entry.count}
+                <div key={entry.id} className="flex gap-1">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      if (!searching && onInspectEvent) {
+                        onInspectEvent(entry.event);
+                      } else {
+                        onSelectEvent(entry.offsetMs);
+                      }
+                    }}
+                    title={searching ? 'Jump to action' : 'Click to inspect play'}
+                    className={`flex w-full items-center gap-2 border border-l-2 border-[#222B3C]/80 px-2.5 py-1.5 text-left transition-colors hover:border-[#00F0FF]/50 hover:bg-[#192130] ${accentBorderForEvent(entry.event)} ${
+                      isActive ? 'ring-1 ring-[#00F0FF]/70' : 'bg-[#0B0E14]/70'
+                    }`}
+                  >
+                    {iconForEvent(entry.event)}
+                    <span className="font-mono-tech flex min-w-0 flex-1 items-center gap-1.5 text-[11px] font-medium text-[#F8FAFC]">
+                      <span className="min-w-0">
+                        <span className="block truncate">{entry.label}</span>
+                        {searching && (entry.event.filePath || entry.event.toolName) && (
+                          <span className="block truncate text-[9px] text-[#8B9BB4]">
+                            {[entry.event.filePath, entry.event.toolName]
+                              .filter(Boolean)
+                              .join(' · ')}
+                          </span>
+                        )}
                       </span>
-                    )}
-                  </span>
-                  <span className="font-mono-tech shrink-0 text-[10px] text-[#8B9BB4]">
-                    {formatOffset(entry.offsetMs)}
-                  </span>
-                </button>
+                      {entry.count > 1 && (
+                        <span className="font-display shrink-0 border border-[#00F0FF]/40 bg-[#00F0FF]/12 px-1 py-0 text-[10px] font-bold text-[#00F0FF]">
+                          ×{entry.count}
+                        </span>
+                      )}
+                    </span>
+                    <span className="font-mono-tech shrink-0 text-[10px] text-[#8B9BB4]">
+                      {formatOffset(entry.offsetMs)}
+                    </span>
+                  </button>
+                  {searching && onInspectEvent && (
+                    <button
+                      type="button"
+                      aria-label={`Inspect ${entry.label}`}
+                      title="Open Play Inspector"
+                      onClick={() => onInspectEvent(entry.event)}
+                      className="shrink-0 border border-[#222B3C] px-2 text-[#8B9BB4] hover:text-[#00F0FF]"
+                    >
+                      <Eye className="h-3.5 w-3.5" />
+                    </button>
+                  )}
+                </div>
               );
             })
           )}
         </div>
 
         {/* Floating Jump to live button when user scrolls up */}
-        {autoScrollPaused && entries.length > 0 && (
+        {!searching && autoScrollPaused && entries.length > 0 && (
           <button
             type="button"
             onClick={handleJumpToLive}

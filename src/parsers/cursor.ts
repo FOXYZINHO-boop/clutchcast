@@ -1,11 +1,15 @@
 import { previewJsonl } from './preview.js';
+import { initialTimestamp, parseTimestamp } from './timestamp.js';
+import { isSyntheticMessage, readHumanMessage } from './message.js';
 import {
   calculateTokenCostUsd,
   detectHighlights,
   estimateReasoningEffort,
+  extractConversationTitle,
   formatCleanModelName,
   formatHighlightLabel,
   generateMatchTitle,
+  SessionModelTracker,
   stripAbsolutePrefix,
   type AgentEvent,
   type MatchOutcome,
@@ -66,17 +70,6 @@ function shortBaseName(filePath: string): string {
   return idx >= 0 ? norm.slice(idx + 1) : norm;
 }
 
-function parseTimestamp(raw: unknown, fallbackMs: number): number {
-  if (typeof raw === 'number' && Number.isFinite(raw)) {
-    return raw < 1e12 ? Math.round(raw * 1000) : Math.round(raw);
-  }
-  if (typeof raw === 'string' && raw.trim()) {
-    const parsed = Date.parse(raw);
-    if (!Number.isNaN(parsed)) return parsed;
-  }
-  return fallbackMs;
-}
-
 function titleCase(word: string): string {
   const low = word.trim().toLowerCase();
   return low ? low.charAt(0).toUpperCase() + low.slice(1) : 'Helper';
@@ -114,14 +107,15 @@ function isCursorObject(obj: Record<string, unknown>): boolean {
   if (
     typeof obj.composerId === 'string' ||
     typeof obj.bubbleId === 'string' ||
+    (typeof obj.conversationId === 'string' &&
+      (obj.type === 'user' || obj.type === 'ai' || obj.type === 1 || obj.type === 2)) ||
     asRecord(obj.toolFormerData) !== undefined ||
     Array.isArray(obj.bubbles) ||
     Array.isArray(obj.tabs)
   ) {
     return true;
   }
-  const agent = (asString(obj.agent) ?? asString(obj.editor) ?? asString(obj.source) ?? '').toLowerCase();
-  if (agent.includes('cursor')) return true;
+  if ([obj.agent, obj.editor, obj.source].some((value) => asString(value)?.toLowerCase().includes('cursor'))) return true;
   if (Array.isArray(obj.conversation)) {
     return obj.conversation.slice(0, 8).some((item) => {
       const r = asRecord(item);
@@ -164,7 +158,7 @@ export class CursorParser implements AgentParser {
   public parse(rawContent: string, options: ParseOptions = {}): MatchReplay {
     const trimmed = rawContent.trim();
     let sessionId = options.id ?? '';
-    let model = 'cursor-agent';
+    const modelTracker = new SessionModelTracker();
     let cwd: string | undefined;
     let customName: string | undefined = options.title;
     let malformedLines = 0;
@@ -175,13 +169,19 @@ export class CursorParser implements AgentParser {
     if (trimmed.startsWith('{')) {
       try {
         const root = asRecord(JSON.parse(trimmed));
-        if (root) {
-          if (!sessionId && asString(root.composerId)) sessionId = asString(root.composerId)!;
-          if (!customName && asString(root.name)) customName = truncate(asString(root.name)!, 64);
+        if (root && (Array.isArray(root.conversation) || Array.isArray(root.bubbles) || Array.isArray(root.tabs))) {
+          if (!sessionId) {
+            const rootId = asString(root.composerId) ?? asString(root.conversationId);
+            if (rootId) sessionId = rootId;
+          }
+          if (!customName) {
+            const rootName = asString(root.name) ?? asString(root.title);
+            if (rootName) customName = rootName;
+          }
           if (asString(root.workspacePath)) cwd = asString(root.workspacePath);
           const modelCfg = asRecord(root.modelConfig);
           const rootModel = asString(root.model) ?? asString(modelCfg?.modelName);
-          if (rootModel) model = rootModel;
+          if (rootModel) modelTracker.record(rootModel);
 
           if (Array.isArray(root.conversation)) {
             for (const b of root.conversation) {
@@ -207,6 +207,12 @@ export class CursorParser implements AgentParser {
             }
             parsedWhole = true;
           }
+        } else if (root && trimmed.includes('\n')) {
+          // A formatted single record cannot be read one line at a time.
+          if (!sessionId) sessionId = asString(root.composerId) ?? asString(root.conversationId) ?? '';
+          cwd = asString(root.workspacePath);
+          bubbles.push(root);
+          parsedWhole = true;
         }
       } catch {
         // Parse as JSONL below
@@ -223,8 +229,10 @@ export class CursorParser implements AgentParser {
             malformedLines += 1;
             continue;
           }
-          if (!sessionId && asString(rec.composerId)) sessionId = asString(rec.composerId)!;
-          if (asString(rec.model)) model = asString(rec.model)!;
+          if (!sessionId) sessionId = asString(rec.composerId) ?? asString(rec.conversationId) ?? '';
+          if (!customName && rec.type === undefined && rec.role === undefined) {
+            customName = asString(rec.name) || asString(rec.title);
+          }
           if (!cwd && asString(rec.workspacePath)) cwd = asString(rec.workspacePath);
           bubbles.push(rec);
         } catch {
@@ -239,6 +247,7 @@ export class CursorParser implements AgentParser {
     const seenUsageByBubbleId = new Map<string, TokenUsage>();
 
     let firstPrompt: string | undefined;
+    let promptCount = 0;
     let currentTurn = 0;
     let eventCounter = 0;
     let subagentCounter = 0;
@@ -294,7 +303,12 @@ export class CursorParser implements AgentParser {
     };
 
     const pushEvent = (ev: Omit<AgentEvent, 'id' | 'offsetMs'>): void => {
-      rawEvents.push({ id: nextId(), ...ev });
+      const activeModel = modelTracker.current();
+      rawEvents.push({
+        id: nextId(),
+        ...(activeModel && ev.model === undefined ? { model: activeModel } : {}),
+        ...ev,
+      });
     };
 
     const isRecentFail = (): boolean =>
@@ -607,7 +621,12 @@ export class CursorParser implements AgentParser {
 
     for (const bubble of bubbles) {
       const fallbackTs = hasExplicitStartTs ? lastTimestampMs + 1_100 : Date.now();
-      const ts = parseTimestamp(bubble.timestamp ?? bubble.createdAt, fallbackTs);
+      const parsedTs = parseTimestamp(bubble.timestamp ?? bubble.createdAt, NaN);
+      const ts = Number.isFinite(parsedTs)
+        ? parsedTs
+        : hasExplicitStartTs
+          ? fallbackTs
+          : initialTimestamp(bubbles, (item) => item.timestamp ?? item.createdAt, fallbackTs);
       if (!hasExplicitStartTs) {
         startTimestampMs = ts;
         lastTimestampMs = ts;
@@ -616,16 +635,32 @@ export class CursorParser implements AgentParser {
         lastTimestampMs = Math.max(lastTimestampMs, ts);
       }
 
-      if (asString(bubble.model)) model = asString(bubble.model)!;
+      const modelConfig = asRecord(bubble.modelConfig);
+      modelTracker.record(asString(bubble.model) ?? asString(modelConfig?.modelName));
       if (bubble.interrupted === true || bubble.aborted === true) interrupted = true;
 
       const isUser =
         bubble.type === 1 || asString(bubble.role) === 'user' || asString(bubble.type) === 'user';
       if (isUser) {
-        const promptText = asString(bubble.text) ?? asString(bubble.content) ?? '';
-        if (promptText.trim()) {
+        const promptText = isSyntheticMessage(bubble) ? '' : readHumanMessage(bubble.content ?? bubble.parts ?? bubble.text);
+        if (promptText) {
+          promptCount += 1;
           currentTurn += 1;
-          if (!firstPrompt) firstPrompt = truncate(promptText, 220);
+          const cleanedPrompt = truncate(promptText, 220);
+          if (!firstPrompt) firstPrompt = promptText.trim().slice(0, 4_000);
+          pushEvent({
+            type: 'USER_PROMPT',
+            timestamp: lastTimestampMs,
+            turn: currentTurn,
+            promptIndex: promptCount,
+            isFollowUp: promptCount >= 2,
+            summary: promptCount === 1 ? 'Prompt #1' : `Follow-up #${promptCount}`,
+            detail: cleanedPrompt,
+            reasoningEffort: 'low',
+            cumulativeCostUsd: stats.totalCostUsd,
+            cumulativeTokens: stats.totalTokens,
+            severity: 'info',
+          });
         }
         continue;
       }
@@ -684,7 +719,7 @@ export class CursorParser implements AgentParser {
           consecutiveFails,
         );
         if (total > 0) {
-          const costUsd = calculateTokenCostUsd(delta, model);
+          const costUsd = calculateTokenCostUsd(delta, modelTracker.current());
           stats.inputTokens += delta.input;
           stats.outputTokens += delta.output;
           stats.cacheReadTokens += delta.cacheRead ?? 0;
@@ -802,6 +837,8 @@ export class CursorParser implements AgentParser {
 
     stats.turns = Math.max(currentTurn, rawEvents.length > 0 ? 1 : 0);
     stats.filesTouched = seenFiles.size;
+    stats.totalPrompts = promptCount;
+    stats.followUps = Math.max(0, promptCount - 1);
 
     const finalTimestampMs = Math.max(startTimestampMs + 1_000, lastTimestampMs + 1_000);
 
@@ -908,21 +945,28 @@ export class CursorParser implements AgentParser {
 
     const resolvedId = sessionId || `cursor-${startTimestampMs}`;
     const resolvedProject = options.projectName?.trim() || (cwd ? shortBaseName(cwd) : 'cursor-workspace');
-    const resolvedTitle =
-      customName ||
-      generateMatchTitle(
-        { id: resolvedId, outcome, badges, stats, events: withHighlights, firstPrompt },
-        { streamerMode: false },
-      );
+    const titleInput = {
+      id: resolvedId,
+      outcome,
+      badges,
+      stats,
+      events: withHighlights,
+      firstPrompt,
+    };
+    const resolvedTitle = (customName && truncate(customName, 64)) || generateMatchTitle(titleInput, { streamerMode: false });
+    const conversationTitle = extractConversationTitle(customName, firstPrompt, titleInput);
+    const { primaryModel, modelsUsed } = modelTracker.resolve('Unknown model');
 
     return {
       id: resolvedId,
       title: resolvedTitle,
+      conversationTitle,
       agent: this.displayName,
-      model,
+      model: primaryModel,
+      modelsUsed,
       mascotId: 'cursor',
       agentLabel: 'CURSOR',
-      cleanModelName: formatCleanModelName(model),
+      cleanModelName: formatCleanModelName(primaryModel),
       projectName: resolvedProject,
       source: options.source ?? 'local',
       startedAt: new Date(startTimestampMs).toISOString(),
@@ -932,7 +976,8 @@ export class CursorParser implements AgentParser {
       highlights,
       stats,
       files: Array.from(new Set(Array.from(seenFiles).map((f) => stripAbsolutePrefix(f) || f))),
-      firstPrompt,
+      firstPrompt: firstPrompt && truncate(firstPrompt, 220),
+      totalPrompts: promptCount,
       events: withHighlights.map((ev) => ({
         ...ev,
         filePath: ev.filePath ? stripAbsolutePrefix(ev.filePath) || ev.filePath : undefined,

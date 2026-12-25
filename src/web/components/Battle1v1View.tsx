@@ -28,6 +28,16 @@ import {
   eventTypeDisplayTone,
   renderArenaFrame,
 } from '../sprites/index.js';
+import {
+  formatExtraModelsBadge,
+  resolveActiveModel,
+  resolveDisplayTitle,
+  resolveExactModel,
+  resolveModelsUsed,
+  resolveTotalPrompts,
+} from '../utils/displayHelpers.js';
+import { battleSoundSince, eventIndexAt } from '../utils/playerNavigation.js';
+import { OneShotPromptBadge } from './BadgePill.js';
 import { FighterCard, MascotPortraitCanvas } from './FighterCard.js';
 
 export interface Battle1v1ViewProps {
@@ -42,34 +52,11 @@ export interface Battle1v1ViewProps {
 
 const SPEEDS = [1, 2, 4, 8] as const;
 
-const MAJOR_SFX_TYPES = new Set<AgentEvent['type']>([
-  'TEST_PASS',
-  'BIG_BUILD_WIN',
-  'TEST_FAIL',
-  'ERROR',
-  'PANIC_DELETE',
-  'OVERHEAT',
-  'SUBAGENT_SPAWN',
-  'HIGHLIGHT',
-  'SESSION_END',
-]);
-
 function formatClock(ms: number): string {
   const totalSec = Math.max(0, Math.floor(ms / 1000));
   const m = Math.floor(totalSec / 60);
   const s = totalSec % 60;
   return `${String(m).padStart(2, '0')}:${String(s).padStart(2, '0')}`;
-}
-
-function getVisibleEvents(events: readonly AgentEvent[], timeMs: number): AgentEvent[] {
-  const result: AgentEvent[] = [];
-  for (let i = 0; i < events.length; i += 1) {
-    const ev = events[i];
-    if (ev && ev.offsetMs <= timeMs) {
-      result.push(ev);
-    }
-  }
-  return result;
 }
 
 function computeLiveSideMetrics(
@@ -125,6 +112,10 @@ function BattleLane({
   const telemetry = useMemo(
     () => computeArenaTelemetry(replay, visibleEvents, currentTimeMs),
     [replay, visibleEvents, currentTimeMs],
+  );
+  const activeModel = useMemo(
+    () => resolveActiveModel(replay, visibleEvents),
+    [replay, visibleEvents],
   );
 
   const recentLogs = useMemo(() => {
@@ -189,7 +180,7 @@ function BattleLane({
 
   return (
     <section
-      className="chamfer-panel flex h-full min-h-0 flex-col overflow-hidden border bg-[#090D16]"
+      className="battle-lane chamfer-panel flex h-full min-h-0 flex-col overflow-hidden border bg-[#090D16]"
       style={{ borderColor: `${accentColor}44` }}
     >
       {/* Side Header Strip */}
@@ -220,7 +211,12 @@ function BattleLane({
 
       {/* Dedicated Fighter Card */}
       <div className="shrink-0">
-        <FighterCard replay={replay} telemetry={telemetry} streamerMode={streamerMode} />
+        <FighterCard
+          replay={replay}
+          telemetry={telemetry}
+          streamerMode={streamerMode}
+          activeModel={activeModel}
+        />
       </div>
 
       {/* 60 FPS Pixel Art Arena Canvas */}
@@ -230,7 +226,7 @@ function BattleLane({
 
       {/* Compact 3-Line Mini Action Log */}
       <div className="shrink-0 border-t border-[#222B3C] bg-[#0B0F18] px-3 py-1.5">
-        <div className="space-y-1">
+        <div className="space-y-1 max-lg:[&>*:not(:last-child)]:hidden">
           {recentLogs.length === 0 ? (
             <div className="font-mono-tech text-[10px] text-[#64748B]">Waiting for first move...</div>
           ) : (
@@ -300,8 +296,8 @@ export function Battle1v1View({
 
   const totalDurationMs = Math.max(1_000, p1Paced.pacedDurationMs, p2Paced.pacedDurationMs);
 
-  const resolvedP1Title = p1Title || p1Replay.title;
-  const resolvedP2Title = p2Title || p2Replay.title;
+  const resolvedP1Title = resolveDisplayTitle(p1Replay, streamerMode, p1Title);
+  const resolvedP2Title = resolveDisplayTitle(p2Replay, streamerMode, p2Title);
 
   const verdict = useMemo(
     () =>
@@ -317,13 +313,13 @@ export function Battle1v1View({
   const elapsedRef = useRef(elapsedMs);
   elapsedRef.current = elapsedMs;
   const lastSfxTimeRef = useRef(0);
-  const seenEventIdsRef = useRef<Set<string>>(new Set());
+  const soundCursor = useRef({ p1: -1, p2: -1 });
 
   // Reset playback cleanly when switching matches or timeline mode
   useEffect(() => {
     setElapsedMs(0);
     elapsedRef.current = 0;
-    seenEventIdsRef.current.clear();
+    soundCursor.current = { p1: -1, p2: -1 };
     setShowVerdict(false);
     setIsPlaying(true);
   }, [p1Replay.id, p2Replay.id, timelineMode]);
@@ -343,23 +339,15 @@ export function Battle1v1View({
 
       // Fire crisp SFX for major events crossed on either side (rate-limited cleanly)
       if (!sfxEngine.isMuted() && now - lastSfxTimeRef.current > 180) {
-        const checkSide = (events: readonly AgentEvent[], sideClock: number) => {
-          for (let i = events.length - 1; i >= 0; i -= 1) {
-            const ev = events[i];
-            if (!ev || ev.offsetMs > sideClock) continue;
-            if (seenEventIdsRef.current.has(ev.id)) break;
-            seenEventIdsRef.current.add(ev.id);
-            if (MAJOR_SFX_TYPES.has(ev.type)) {
-              sfxEngine.playForEvent(ev.type, ev.highlight);
-              lastSfxTimeRef.current = now;
-              return true;
-            }
-          }
-          return false;
+        const checkSide = (side: 'p1' | 'p2', events: readonly AgentEvent[]) => {
+          const event = battleSoundSince(events, soundCursor.current[side], next);
+          soundCursor.current[side] = next;
+          return event;
         };
-        const triggered = checkSide(p1Paced.replay.events, Math.min(next, p1Paced.pacedDurationMs));
-        if (!triggered) {
-          checkSide(p2Paced.replay.events, Math.min(next, p2Paced.pacedDurationMs));
+        const event = checkSide('p1', p1Paced.replay.events) ?? checkSide('p2', p2Paced.replay.events);
+        if (event) {
+          sfxEngine.playForEvent(event.type, event.highlight);
+          lastSfxTimeRef.current = now;
         }
       }
 
@@ -379,13 +367,15 @@ export function Battle1v1View({
   const p1TimeMs = Math.min(elapsedMs, p1Paced.pacedDurationMs);
   const p2TimeMs = Math.min(elapsedMs, p2Paced.pacedDurationMs);
 
+  const p1Index = eventIndexAt(p1Paced.replay.events, p1TimeMs);
+  const p2Index = eventIndexAt(p2Paced.replay.events, p2TimeMs);
   const p1Visible = useMemo(
-    () => getVisibleEvents(p1Paced.replay.events, p1TimeMs),
-    [p1Paced.replay.events, p1TimeMs],
+    () => p1Paced.replay.events.slice(0, p1Index + 1),
+    [p1Paced.replay.events, p1Index],
   );
   const p2Visible = useMemo(
-    () => getVisibleEvents(p2Paced.replay.events, p2TimeMs),
-    [p2Paced.replay.events, p2TimeMs],
+    () => p2Paced.replay.events.slice(0, p2Index + 1),
+    [p2Paced.replay.events, p2Index],
   );
 
   const p1Finished = elapsedMs >= p1Paced.pacedDurationMs;
@@ -408,6 +398,16 @@ export function Battle1v1View({
     () => computeLiveSideMetrics(p2Visible, p2Replay, p2Finished),
     [p2Visible, p2Replay, p2Finished],
   );
+  const p1ActiveModel = useMemo(
+    () => resolveActiveModel(p1Paced.replay, p1Visible),
+    [p1Paced.replay, p1Visible],
+  );
+  const p2ActiveModel = useMemo(
+    () => resolveActiveModel(p2Paced.replay, p2Visible),
+    [p2Paced.replay, p2Visible],
+  );
+  const p1PromptsTotal = useMemo(() => resolveTotalPrompts(p1Replay), [p1Replay]);
+  const p2PromptsTotal = useMemo(() => resolveTotalPrompts(p2Replay), [p2Replay]);
 
   const liveLeader: 'P1' | 'P2' | 'TIED' = useMemo(() => {
     if (elapsedMs >= totalDurationMs) {
@@ -426,7 +426,7 @@ export function Battle1v1View({
     if (elapsedRef.current >= totalDurationMs) {
       setElapsedMs(0);
       elapsedRef.current = 0;
-      seenEventIdsRef.current.clear();
+      soundCursor.current = { p1: -1, p2: -1 };
       setShowVerdict(false);
       setIsPlaying(true);
       return;
@@ -438,7 +438,7 @@ export function Battle1v1View({
     sfxEngine.unlock();
     setElapsedMs(0);
     elapsedRef.current = 0;
-    seenEventIdsRef.current.clear();
+    soundCursor.current = { p1: -1, p2: -1 };
     setShowVerdict(false);
     setIsPlaying(true);
   }, []);
@@ -460,23 +460,12 @@ export function Battle1v1View({
       const clamped = Math.max(0, Math.min(totalDurationMs, nextMs));
       elapsedRef.current = clamped;
       setElapsedMs(clamped);
-      // Mark already-passed events as seen so scrubbing doesn't trigger a burst of old SFX
-      seenEventIdsRef.current.clear();
-      for (const ev of p1Paced.replay.events) {
-        if (ev.offsetMs <= Math.min(clamped, p1Paced.pacedDurationMs)) {
-          seenEventIdsRef.current.add(ev.id);
-        }
-      }
-      for (const ev of p2Paced.replay.events) {
-        if (ev.offsetMs <= Math.min(clamped, p2Paced.pacedDurationMs)) {
-          seenEventIdsRef.current.add(ev.id);
-        }
-      }
+      soundCursor.current = { p1: clamped, p2: clamped };
       if (clamped < totalDurationMs) {
         setShowVerdict(false);
       }
     },
-    [totalDurationMs, p1Paced, p2Paced],
+    [totalDurationMs],
   );
 
   // Keyboard shortcuts (`Space`, `M`, `H`, `Esc`)
@@ -516,7 +505,7 @@ export function Battle1v1View({
   const p2FinishPct = Math.min(100, (p2Paced.pacedDurationMs / totalDurationMs) * 100);
 
   return (
-    <div className="relative flex min-h-0 flex-1 flex-col gap-2.5 overflow-hidden bg-[#0B0E14] px-3 py-2.5">
+    <div className="relative flex min-h-0 flex-1 flex-col gap-2.5 overflow-x-hidden overflow-y-auto bg-[#0B0E14] px-3 py-2.5">
       {/* Top Head-to-Head Scoreboard Bar */}
       <header className="chamfer-panel flex shrink-0 flex-wrap items-center justify-between gap-2 border border-[#222B3C] bg-[#121722] px-3 py-2">
         <div className="flex items-center gap-2">
@@ -535,15 +524,19 @@ export function Battle1v1View({
         </div>
 
         {/* Center Live Head-to-Head Metrics */}
-        <div className="flex min-w-0 flex-1 items-center justify-center gap-2 sm:gap-4">
+        <div className="flex min-w-0 flex-1 items-center justify-center gap-2 max-lg:order-last max-lg:basis-full sm:gap-4">
           <div className="flex min-w-0 items-center gap-2 text-right">
             <div className="min-w-0">
-              <div className="font-display truncate text-[11px] font-bold text-[#00F0FF] uppercase">
-                {p1Replay.cleanModelName}
+              <div
+                title={p1ActiveModel}
+                className="font-mono-tech line-clamp-2 max-w-[230px] break-all text-[11px] leading-tight font-bold text-[#00F0FF]"
+              >
+                {p1ActiveModel}
               </div>
-              <div className="font-mono-tech flex items-center justify-end gap-2 text-[10px] text-[#94A3B8]">
+              <div className="font-mono-tech flex flex-wrap items-center justify-end gap-x-2 text-[10px] text-[#94A3B8]">
                 <span className="text-[#10B981]">${p1Metrics.costUsd.toFixed(2)}</span>
                 <span>R{p1Metrics.rounds}</span>
+                {p1PromptsTotal > 0 && <span>P{p1PromptsTotal}</span>}
                 <span className={p1Metrics.errors > 0 ? 'text-[#FF3B5C]' : ''}>
                   {p1Metrics.errors} err
                 </span>
@@ -569,12 +562,16 @@ export function Battle1v1View({
 
           <div className="flex min-w-0 items-center gap-2 text-left">
             <div className="min-w-0">
-              <div className="font-display truncate text-[11px] font-bold text-[#10B981] uppercase">
-                {p2Replay.cleanModelName}
+              <div
+                title={p2ActiveModel}
+                className="font-mono-tech line-clamp-2 max-w-[230px] break-all text-[11px] leading-tight font-bold text-[#10B981]"
+              >
+                {p2ActiveModel}
               </div>
-              <div className="font-mono-tech flex items-center gap-2 text-[10px] text-[#94A3B8]">
+              <div className="font-mono-tech flex flex-wrap items-center gap-x-2 text-[10px] text-[#94A3B8]">
                 <span className="text-[#10B981]">${p2Metrics.costUsd.toFixed(2)}</span>
                 <span>R{p2Metrics.rounds}</span>
+                {p2PromptsTotal > 0 && <span>P{p2PromptsTotal}</span>}
                 <span className={p2Metrics.errors > 0 ? 'text-[#FF3B5C]' : ''}>
                   {p2Metrics.errors} err
                 </span>
@@ -613,7 +610,7 @@ export function Battle1v1View({
       </header>
 
       {/* Center 50% / 50% Split Arena */}
-      <main className="grid min-h-0 flex-1 grid-cols-1 gap-3 overflow-hidden grid-rows-2 lg:grid-cols-2 lg:grid-rows-1">
+      <main className="grid min-h-[300px] flex-1 grid-cols-1 grid-rows-[repeat(2,minmax(274px,1fr))] gap-3 overflow-y-auto lg:grid-cols-2 lg:grid-rows-1">
         <BattleLane
           side="P1"
           accentColor="#00F0FF"
@@ -803,10 +800,24 @@ export function Battle1v1View({
                 {/* Side-by-Side Comparison Cards */}
                 <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
                   {[
-                    { key: 'p1' as const, label: 'P1', side: verdict.p1, accent: '#00F0FF' },
-                    { key: 'p2' as const, label: 'P2', side: verdict.p2, accent: '#10B981' },
-                  ].map(({ key, label, side, accent }) => {
+                    {
+                      key: 'p1' as const,
+                      label: 'P1',
+                      side: verdict.p1,
+                      replay: p1Replay,
+                      accent: '#00F0FF',
+                    },
+                    {
+                      key: 'p2' as const,
+                      label: 'P2',
+                      side: verdict.p2,
+                      replay: p2Replay,
+                      accent: '#10B981',
+                    },
+                  ].map(({ key, label, side, replay: sideReplay, accent }) => {
                     const isWinner = verdict.winner === key;
+                    const sideExactModel = resolveExactModel(sideReplay);
+                    const sideExtraModels = formatExtraModelsBadge(resolveModelsUsed(sideReplay));
                     return (
                       <div
                         key={key}
@@ -836,9 +847,23 @@ export function Battle1v1View({
                                   WINNER
                                 </span>
                               )}
+                              {side.isOneShotPrompt && <OneShotPromptBadge compact />}
                             </div>
-                            <div className="font-display truncate text-xs font-bold text-[#F8FAFC] uppercase">
-                              {side.model}
+                            <div className="flex min-w-0 items-center gap-1">
+                              <div
+                                title={sideExactModel}
+                                className="font-mono-tech truncate text-xs font-bold text-[#F8FAFC]"
+                              >
+                                {sideExactModel}
+                              </div>
+                              {sideExtraModels && (
+                                <span
+                                  title={sideExtraModels.tooltip}
+                                  className="font-mono-tech shrink-0 border border-[#00F0FF]/40 bg-[#00F0FF]/10 px-1 text-[8.5px] text-[#00F0FF]"
+                                >
+                                  {sideExtraModels.label}
+                                </span>
+                              )}
                             </div>
                             <div className="font-mono-tech truncate text-[10px] text-[#8B9BB4]">
                               {side.title}
@@ -858,13 +883,17 @@ export function Battle1v1View({
                             </div>
                           </div>
                           <div className="border border-[#1E293B] bg-[#0B0E14] px-2 py-1">
-                            <div className="text-[9px] text-[#64748B]">ERRORS</div>
-                            <div
-                              className={`font-bold ${
-                                side.totalErrors > 0 ? 'text-[#FF3B5C]' : 'text-[#34D399]'
-                              }`}
-                            >
-                              {side.totalErrors}
+                            <div className="text-[9px] text-[#64748B]">ERRORS · PROMPTS</div>
+                            <div className="font-bold text-[#CBD5E1]">
+                              <span
+                                className={
+                                  side.totalErrors > 0 ? 'text-[#FF3B5C]' : 'text-[#34D399]'
+                                }
+                              >
+                                {side.totalErrors}
+                              </span>
+                              <span className="text-[#64748B]"> · </span>
+                              <span className="text-[#00F0FF]">PROMPTS: {side.totalPrompts}</span>
                             </div>
                           </div>
                           <div className="border border-[#1E293B] bg-[#0B0E14] px-2 py-1">

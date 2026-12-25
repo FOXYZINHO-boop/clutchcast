@@ -1,8 +1,8 @@
-import { drawTruncatedText } from './canvasText.js';
+import { drawModelId, drawTruncatedText } from './canvasText.js';
 import {
-  formatCleanModelName,
   formatCompactDuration,
   formatHighlightLabel,
+  isPublicModelId,
   privateMatchTitle,
   sanitizeMatchReplay,
   type AgentMascotId,
@@ -36,6 +36,28 @@ export interface Battle1v1ShareCardParams {
   streamerMode: boolean;
 }
 
+export interface SoloShareCardMeta {
+  displayTitle: string;
+  exactModel: string;
+  modelsUsed: string[];
+  extraModelsCount: number;
+  extraModelsLabel: string | null;
+  agentTag: string;
+  totalPrompts: number;
+  isOneShotPrompt: boolean;
+  badges: string[];
+}
+
+export interface Battle1v1SideCardMeta {
+  displayTitle: string;
+  exactModel: string;
+  extraModelsCount: number;
+  extraModelsLabel: string | null;
+  totalPrompts: number;
+  isOneShotPrompt: boolean;
+  badges: string[];
+}
+
 function isMatchReplay(match: MatchSummary | MatchReplay): match is MatchReplay {
   return 'events' in match && Array.isArray(match.events);
 }
@@ -59,7 +81,12 @@ function badgeColor(badge: string): string {
   }
   if (upper.includes('BURN')) return '#FF3B5C';
   if (upper.includes('LOOP')) return '#F59E0B';
-  if (upper.includes('ONE-SHOT') || upper.includes('FAST') || upper.includes('CHEAP')) {
+  if (
+    upper.includes('1-SHOT') ||
+    upper.includes('ONE-SHOT') ||
+    upper.includes('FAST') ||
+    upper.includes('CHEAP')
+  ) {
     return '#00F0FF';
   }
   return '#A78BFA';
@@ -87,7 +114,7 @@ function mascotPoseForOutcome(
   outcome: MatchOutcome,
   badges: readonly string[],
 ): { pose: MascotPose; eyeOverride?: MascotEyeExpression } {
-  if (badges.some((b) => b.toUpperCase().includes('ONE-SHOT'))) {
+  if (badges.some((b) => b.toUpperCase().includes('1-SHOT') || b.toUpperCase().includes('ONE-SHOT'))) {
     return { pose: 'cool', eyeOverride: 'cool' };
   }
   if (outcome === 'VICTORY') {
@@ -97,6 +124,172 @@ function mascotPoseForOutcome(
     return { pose: 'defeat', eyeOverride: 'sad' };
   }
   return { pose: 'idle', eyeOverride: 'squint' };
+}
+
+function countPrompts(match: MatchSummary | MatchReplay): number {
+  if (typeof match.totalPrompts === 'number' && match.totalPrompts >= 0) {
+    return match.totalPrompts;
+  }
+  if (typeof match.stats.totalPrompts === 'number' && match.stats.totalPrompts >= 0) {
+    return match.stats.totalPrompts;
+  }
+  if (isMatchReplay(match)) {
+    return match.events.filter((e) => e.type === 'USER_PROMPT').length;
+  }
+  return 0;
+}
+
+/**
+ * Pure metadata resolver for Solo Share Cards.
+ * Strictly enforces Privacy Shield: when `streamerMode === true`, NEVER exposes
+ * `conversationTitle`, raw user prompt text, or non-public model strings, while keeping
+ * exact public model IDs, `+N MODELS`, `PROMPTS`, and `1-SHOT` visible.
+ */
+export function resolveSoloShareCardMeta(params: SoloShareCardParams): SoloShareCardMeta {
+  const { customTitle, streamerMode } = params;
+  const match =
+    streamerMode && isMatchReplay(params.match)
+      ? sanitizeMatchReplay(params.match)
+      : params.match;
+
+  const isDemo = match.source === 'demo';
+  const allowModel = (raw: string): boolean => {
+    const trimmed = raw.trim();
+    if (!trimmed || trimmed.toLowerCase() === 'unknown model') return false;
+    return !streamerMode || isDemo || isPublicModelId(trimmed);
+  };
+
+  const rawPrimary = (match.model ?? '').trim();
+  const exactModel = allowModel(rawPrimary) ? rawPrimary : 'Unknown model';
+
+  const rawModels =
+    match.modelsUsed && match.modelsUsed.length > 0
+      ? match.modelsUsed
+      : rawPrimary
+        ? [rawPrimary]
+        : [];
+  const visibleModels: string[] = [];
+  const seen = new Set<string>();
+  for (const m of rawModels) {
+    const trimmed = m.trim();
+    if (!allowModel(trimmed)) continue;
+    const key = trimmed.toLowerCase();
+    if (seen.has(key)) continue;
+    seen.add(key);
+    visibleModels.push(trimmed);
+  }
+  if (exactModel !== 'Unknown model' && !seen.has(exactModel.toLowerCase())) {
+    visibleModels.unshift(exactModel);
+  }
+
+  const extraModelsCount = Math.max(0, visibleModels.length - 1);
+  const extraModelsLabel =
+    extraModelsCount > 0
+      ? `+${extraModelsCount} ${extraModelsCount === 1 ? 'MODEL' : 'MODELS'}`
+      : null;
+
+  const displayTitle = streamerMode
+    ? match.sanitized || isDemo
+      ? match.title
+      : privateMatchTitle(match)
+    : customTitle?.trim() || match.conversationTitle?.trim() || match.title;
+
+  const totalPrompts = countPrompts(match);
+  const isOneShotPrompt = match.outcome === 'VICTORY' && totalPrompts === 1;
+
+  const badges: string[] = [];
+  if (isOneShotPrompt) {
+    badges.push('1-SHOT');
+  }
+  for (const b of match.badges) {
+    const formatted = formatHighlightLabel(b as HighlightBadgeType).replace(/!$/, '');
+    if (isOneShotPrompt && formatted.toUpperCase() === 'ONE-SHOT') continue;
+    if (!badges.includes(formatted)) {
+      badges.push(formatted);
+    }
+  }
+  if (
+    isMatchReplay(match) &&
+    match.events.some((e) => e.type === 'BIG_BUILD_WIN') &&
+    !badges.some((b) => b.includes('BIG BUILD'))
+  ) {
+    badges.push('BIG BUILD');
+  }
+
+  return {
+    displayTitle,
+    exactModel,
+    modelsUsed: visibleModels,
+    extraModelsCount,
+    extraModelsLabel,
+    agentTag: match.agentLabel || match.agent.toUpperCase(),
+    totalPrompts,
+    isOneShotPrompt,
+    badges,
+  };
+}
+
+/**
+ * Pure metadata resolver for one fighter side of a 1v1 Share Card.
+ */
+export function resolveBattle1v1SideMeta(
+  side: Battle1v1SideStats,
+  streamerMode: boolean,
+): Battle1v1SideCardMeta {
+  const displayTitle = streamerMode
+    ? side.privateTitle
+    : side.title?.trim() || side.privateTitle;
+
+  const rawModel = (side.model ?? '').trim();
+  let exactModel: string;
+  if (!streamerMode) {
+    exactModel = rawModel || 'Unknown model';
+  } else if (rawModel && isPublicModelId(rawModel)) {
+    exactModel = rawModel;
+  } else if (side.privateModel && side.privateModel !== 'AI MODEL') {
+    exactModel = side.privateModel;
+  } else {
+    exactModel = 'Unknown model';
+  }
+
+  const sourceModels = streamerMode
+    ? (side.privateModelsUsed ?? (exactModel !== 'Unknown model' ? [exactModel] : []))
+    : (side.modelsUsed ?? (exactModel !== 'Unknown model' ? [exactModel] : []));
+  const seen = new Set<string>();
+  for (const m of sourceModels) {
+    const trimmed = m.trim();
+    if (!trimmed || trimmed.toLowerCase() === 'unknown model') continue;
+    if (streamerMode && !isPublicModelId(trimmed)) continue;
+    seen.add(trimmed.toLowerCase());
+  }
+  if (isPublicModelId(exactModel) || (!streamerMode && exactModel.toLowerCase() !== 'unknown model')) {
+    seen.add(exactModel.toLowerCase());
+  }
+  const extraModelsCount = Math.max(0, seen.size - 1);
+  const extraModelsLabel =
+    extraModelsCount > 0
+      ? `+${extraModelsCount} ${extraModelsCount === 1 ? 'MODEL' : 'MODELS'}`
+      : null;
+
+  const totalPrompts = typeof side.totalPrompts === 'number' ? Math.max(0, side.totalPrompts) : 0;
+  const isOneShotPrompt =
+    typeof side.isOneShotPrompt === 'boolean'
+      ? side.isOneShotPrompt
+      : side.outcome === 'VICTORY' && totalPrompts === 1;
+
+  const badges = isOneShotPrompt
+    ? ['1-SHOT', ...side.badges.filter((b) => b.toUpperCase() !== '1-SHOT')]
+    : [...side.badges];
+
+  return {
+    displayTitle,
+    exactModel,
+    extraModelsCount,
+    extraModelsLabel,
+    totalPrompts,
+    isOneShotPrompt,
+    badges,
+  };
 }
 
 function drawChamferRect(
@@ -163,7 +356,6 @@ function drawRoundedRect(
   ctx.restore();
 }
 
-
 /**
  * Wraps long titles cleanly up to `maxLines` with ellipsis on the final line
  * so text never clips or collides with neighboring badges/tiles.
@@ -189,13 +381,11 @@ function drawWrappedTitle(
     if (ctx.measureText(candidate).width <= maxWidth) {
       current = candidate;
     } else if (!current) {
-      // Single ultra-long word
       lines.push(word);
       if (lines.length >= maxLines) break;
     } else {
       lines.push(current);
       if (lines.length >= maxLines - 1) {
-        // Put all remaining words into the last line and truncate cleanly
         current = words.slice(i).join(' ');
         break;
       }
@@ -226,7 +416,6 @@ function drawTacticalBackground(
   ctx.fillStyle = '#0B0E14';
   ctx.fillRect(0, 0, W, H);
 
-  // Subtle dual radial atmosphere
   const gLeft = ctx.createRadialGradient(220, 260, 20, 220, 260, 440);
   gLeft.addColorStop(0, `${leftGlowColor}24`);
   gLeft.addColorStop(1, 'rgba(11, 14, 20, 0)');
@@ -239,7 +428,6 @@ function drawTacticalBackground(
   ctx.fillStyle = gRight;
   ctx.fillRect(0, 0, W, H);
 
-  // Subtle tactical coordinate grid
   ctx.save();
   ctx.strokeStyle = 'rgba(139, 155, 180, 0.065)';
   ctx.lineWidth = 1;
@@ -285,7 +473,6 @@ function drawPrivateLockBadge(
     1.5,
   );
 
-  // Crisp lock icon
   const lx = x + padX;
   const ly = topY + h / 2;
   ctx.strokeStyle = '#00F0FF';
@@ -326,35 +513,19 @@ export function renderSoloShareCard(
   ctx: CanvasRenderingContext2D,
   params: SoloShareCardParams,
 ): void {
-  const { customTitle, streamerMode } = params;
-  const match = streamerMode && isMatchReplay(params.match)
-    ? sanitizeMatchReplay(params.match)
-    : params.match;
+  const { streamerMode } = params;
+  const match =
+    streamerMode && isMatchReplay(params.match)
+      ? sanitizeMatchReplay(params.match)
+      : params.match;
+  const meta = resolveSoloShareCardMeta(params);
+
   const W = SHARE_CARD_WIDTH;
   const H = SHARE_CARD_HEIGHT;
 
   const mascotId = resolveMascotId(match.agent, match.model, match.mascotId);
   const palette = getMascotPalette(mascotId);
   const accent = outcomeAccent(match.outcome);
-  const cleanModel = streamerMode && !match.sanitized && match.source !== 'demo'
-    ? 'AI MODEL'
-    : match.cleanModelName || formatCleanModelName(match.model);
-  const agentTag = match.agentLabel || match.agent.toUpperCase();
-  const displayTitle = streamerMode
-    ? match.sanitized || match.source === 'demo' ? match.title : privateMatchTitle(match)
-    : customTitle?.trim() || match.title;
-
-  // Collect highlight badges (including BIG BUILD if present in replay events)
-  const displayBadges: string[] = match.badges.map((b: HighlightBadgeType) =>
-    formatHighlightLabel(b).replace(/!$/, ''),
-  );
-  if (
-    isMatchReplay(match) &&
-    match.events.some((e) => e.type === 'BIG_BUILD_WIN') &&
-    !displayBadges.some((b) => b.includes('BIG BUILD'))
-  ) {
-    displayBadges.push('BIG BUILD');
-  }
 
   ctx.save();
   drawTacticalBackground(ctx, palette.glow, accent);
@@ -384,7 +555,6 @@ export function renderSoloShareCard(
   const pedH = 496;
   drawChamferRect(ctx, pedX, pedY, pedW, pedH, 18, '#0A0F1A', '#243047', 1.8);
 
-  // Stepped inner glow backdrop behind mascot
   const pedGrad = ctx.createRadialGradient(
     pedX + pedW / 2,
     pedY + 215,
@@ -408,7 +578,7 @@ export function renderSoloShareCard(
   ctx.restore();
 
   // Perspective floor horizon & glowing pixel platform ring
-  const floorLineY = pedY + 332;
+  const floorLineY = pedY + 324;
   ctx.strokeStyle = `${palette.glow}55`;
   ctx.lineWidth = 2;
   ctx.beginPath();
@@ -425,25 +595,33 @@ export function renderSoloShareCard(
   ctx.restore();
 
   // Draw large crisp integer-scaled pixel mascot (16x16 * 12 = 192x192)
-  const { pose, eyeOverride } = mascotPoseForOutcome(match.outcome, displayBadges);
+  const { pose, eyeOverride } = mascotPoseForOutcome(match.outcome, meta.badges);
   ctx.save();
   ctx.imageSmoothingEnabled = false;
-  drawMascotSprite(ctx, mascotId, pose, pedX + pedW / 2, pedY + 218, 12, 0, {
+  drawMascotSprite(ctx, mascotId, pose, pedX + pedW / 2, pedY + 210, 12, 0, {
     eyeOverride,
   });
   ctx.restore();
 
-  // Pedestal nameplate (Agent + Clean Model)
-  const plateY = pedY + 382;
+  // Pedestal nameplate (Agent pill + optional +N MODELS pill + Exact Model ID)
+  const plateY = pedY + 362;
   ctx.save();
   ctx.font = `700 13px ${FONT_DISPLAY}`;
-  const agentTagW = Math.min(pedW - 48, ctx.measureText(agentTag).width + 26);
+  const agentTextW = ctx.measureText(meta.agentTag).width;
+  const extraPillW = meta.extraModelsLabel
+    ? ctx.measureText(meta.extraModelsLabel).width + 18
+    : 0;
+  const pillGap = extraPillW > 0 ? 8 : 0;
+  const agentTagW = Math.min(pedW - 44 - extraPillW - pillGap, agentTextW + 24);
+  const totalPillsW = agentTagW + pillGap + extraPillW;
+  const pillsStartX = pedX + (pedW - totalPillsW) / 2;
+
   drawRoundedRect(
     ctx,
-    pedX + (pedW - agentTagW) / 2,
+    pillsStartX,
     plateY,
     agentTagW,
-    28,
+    26,
     5,
     'rgba(15, 23, 42, 0.95)',
     palette.glow,
@@ -452,19 +630,48 @@ export function renderSoloShareCard(
   ctx.fillStyle = palette.highlight;
   ctx.textAlign = 'center';
   ctx.textBaseline = 'middle';
-  ctx.fillText(agentTag, pedX + pedW / 2, plateY + 15);
+  drawTruncatedText(ctx, meta.agentTag, pillsStartX + agentTagW / 2, plateY + 14, agentTagW - 24);
 
+  if (meta.extraModelsLabel && extraPillW > 0) {
+    const exX = pillsStartX + agentTagW + pillGap;
+    drawRoundedRect(
+      ctx,
+      exX,
+      plateY,
+      extraPillW,
+      26,
+      5,
+      'rgba(0, 240, 255, 0.14)',
+      'rgba(0, 240, 255, 0.55)',
+      1.3,
+    );
+    ctx.fillStyle = '#38BDF8';
+    ctx.font = `700 11.5px ${FONT_MONO}`;
+    ctx.fillText(meta.extraModelsLabel, exX + extraPillW / 2, plateY + 14);
+  }
+
+  // Fit the exact model ID in the pedestal.
   ctx.textBaseline = 'alphabetic';
   ctx.fillStyle = '#F8FAFC';
-  ctx.font = `700 26px ${FONT_DISPLAY}`;
-  drawTruncatedText(ctx, cleanModel, pedX + pedW / 2, plateY + 66, pedW - 32);
+  ctx.textAlign = 'center';
+  drawModelId(ctx, meta.exactModel, pedX + pedW / 2, plateY + 62, pedW - 30, 22, 14);
+
+  if (meta.totalPrompts > 0) {
+    ctx.fillStyle = '#94A3B8';
+    ctx.font = `700 12px ${FONT_MONO}`;
+    ctx.fillText(
+      `PROMPTS: ${meta.totalPrompts}`,
+      pedX + pedW / 2,
+      plateY + 90,
+    );
+  }
   ctx.restore();
 
-  // RIGHT PANEL: Outcome, Identity, Title, Badges & 4 Big Metric Tiles
+  // RIGHT PANEL: Outcome, Prompts, Title, Badges & 4 Big Metric Tiles
   const rightX = 456;
   const rightW = frameX + frameW - rightX - 34;
 
-  // Top row: Outcome pill + PRIVATE lock badge
+  // Top row: Outcome pill + source pill + PROMPTS: Y pill + PRIVATE lock badge
   ctx.save();
   ctx.font = `700 16px ${FONT_DISPLAY}`;
   const outW = ctx.measureText(match.outcome).width + 32;
@@ -473,13 +680,37 @@ export function renderSoloShareCard(
   ctx.textBaseline = 'middle';
   ctx.fillText(match.outcome, rightX + 16, pedY + 18);
 
-  // Subtle source pill next to outcome
+  let topCursorX = rightX + outW + 10;
+
   const srcLabel = match.source.toUpperCase();
   ctx.font = `700 12px ${FONT_MONO}`;
   const srcW = ctx.measureText(srcLabel).width + 20;
-  drawRoundedRect(ctx, rightX + outW + 10, pedY + 3, srcW, 28, 5, '#0B0E14', '#26354E', 1.2);
+  drawRoundedRect(ctx, topCursorX, pedY + 3, srcW, 28, 5, '#0B0E14', '#26354E', 1.2);
   ctx.fillStyle = '#94A3B8';
-  ctx.fillText(srcLabel, rightX + outW + 20, pedY + 18);
+  ctx.fillText(srcLabel, topCursorX + 10, pedY + 18);
+  topCursorX += srcW + 10;
+
+  if (meta.totalPrompts > 0) {
+    const promptText = `PROMPTS: ${meta.totalPrompts}`;
+    ctx.font = `700 12px ${FONT_MONO}`;
+    const pW = ctx.measureText(promptText).width + 20;
+    const maxRight = streamerMode ? rightX + rightW - 126 : rightX + rightW;
+    if (topCursorX + pW <= maxRight) {
+      drawRoundedRect(
+        ctx,
+        topCursorX,
+        pedY + 3,
+        pW,
+        28,
+        5,
+        'rgba(56, 189, 248, 0.12)',
+        'rgba(56, 189, 248, 0.45)',
+        1.2,
+      );
+      ctx.fillStyle = '#38BDF8';
+      ctx.fillText(promptText, topCursorX + 10, pedY + 18);
+    }
+  }
   ctx.restore();
 
   if (streamerMode) {
@@ -489,28 +720,28 @@ export function renderSoloShareCard(
   // Match Title (up to 2 crisp wrapped lines, never overflows)
   ctx.save();
   ctx.fillStyle = '#F8FAFC';
-  ctx.font = `700 40px ${FONT_DISPLAY}`;
+  ctx.font = `700 38px ${FONT_DISPLAY}`;
   const titleLines = drawWrappedTitle(
     ctx,
-    displayTitle.toUpperCase(),
+    meta.displayTitle.toUpperCase(),
     rightX,
     pedY + 86,
     rightW,
-    46,
+    45,
     2,
   );
   ctx.restore();
 
-  // Highlight Badges row
+  // Highlight Badges row (includes prominent 1-SHOT when outcome === VICTORY && totalPrompts === 1)
   const badgesY = pedY + (titleLines > 1 ? 156 : 124);
   let badgeCursorX = rightX;
   const maxBadgeRight = rightX + rightW;
-  const badgesToRender = displayBadges.length > 0 ? displayBadges.slice(0, 4) : ['CLEAN RUN'];
+  const badgesToRender = meta.badges.length > 0 ? meta.badges.slice(0, 4) : ['CLEAN RUN'];
 
   ctx.save();
   ctx.font = `700 14px ${FONT_DISPLAY}`;
   for (const label of badgesToRender) {
-    const bColor = displayBadges.length > 0 ? badgeColor(label) : '#38BDF8';
+    const bColor = meta.badges.length > 0 ? badgeColor(label) : '#38BDF8';
     const bw = ctx.measureText(label).width + 26;
     if (badgeCursorX + bw > maxBadgeRight) break;
     drawRoundedRect(ctx, badgeCursorX, badgesY, bw, 32, 5, `${bColor}1E`, `${bColor}99`, 1.4);
@@ -564,7 +795,6 @@ export function renderSoloShareCard(
     const tx = rightX + idx * (tileW + tileGap);
     drawChamferRect(ctx, tx, tilesY, tileW, tileH, 12, '#0B0E14', '#243047', 1.6);
 
-    // Top bar accent
     ctx.fillStyle = tile.color;
     ctx.fillRect(tx + 1, tilesY + 1, tileW - 14, 3);
 
@@ -586,8 +816,8 @@ export function renderSoloShareCard(
 
   const subMetrics = [
     { label: 'TOKENS', value: match.stats.totalTokens.toLocaleString('en-US') },
+    { label: 'PROMPTS', value: meta.totalPrompts > 0 ? String(meta.totalPrompts) : '—' },
     { label: 'FILES TOUCHED', value: String(match.stats.filesTouched) },
-    { label: 'EDITS', value: String(match.stats.fileEdits + match.stats.fileCreates) },
     { label: 'ERRORS', value: String(match.stats.errors + match.stats.testsFailed) },
   ];
 
@@ -639,6 +869,7 @@ export function renderSoloShareCard(
 function draw1v1SideCard(params: {
   ctx: CanvasRenderingContext2D;
   side: Battle1v1SideStats;
+  meta: Battle1v1SideCardMeta;
   slotLabel: 'PLAYER 1' | 'PLAYER 2';
   isWinner: boolean;
   isDraw: boolean;
@@ -648,19 +879,14 @@ function draw1v1SideCard(params: {
   y: number;
   w: number;
   h: number;
-  streamerMode: boolean;
 }): void {
-  const { ctx, side, slotLabel, isWinner, isDraw, facing, accentColor, x, y, w, h, streamerMode } =
-    params;
+  const { ctx, side, meta, slotLabel, isWinner, isDraw, facing, accentColor, x, y, w, h } = params;
   const mascotId = resolveMascotId(side.agent, side.model, side.mascotId);
   const palette = getMascotPalette(mascotId);
   const borderCol = isWinner ? '#10B981' : accentColor;
-  const title = streamerMode ? side.privateTitle : side.title;
-  const cleanModel = streamerMode ? side.privateModel : formatCleanModelName(side.model);
 
   drawChamferRect(ctx, x, y, w, h, 16, '#0C1220', borderCol, isWinner ? 2.6 : 1.6);
 
-  // Glowing winner / draw ribbon along top edge
   if (isWinner) {
     ctx.fillStyle = '#10B981';
     ctx.fillRect(x + 2, y + 1, w - 18, 5);
@@ -670,27 +896,27 @@ function draw1v1SideCard(params: {
   ctx.save();
   ctx.fillStyle = accentColor;
   ctx.font = `700 13px ${FONT_DISPLAY}`;
-  ctx.fillText(slotLabel, x + 18, y + 28);
+  ctx.fillText(slotLabel, x + 18, y + 26);
 
   if (isWinner || isDraw) {
     const tagText = isWinner ? 'WINNER' : 'DRAW';
     const tagCol = isWinner ? '#10B981' : '#F59E0B';
     ctx.font = `700 13px ${FONT_DISPLAY}`;
     const tw = ctx.measureText(tagText).width + 24;
-    drawRoundedRect(ctx, x + w - tw - 16, y + 10, tw, 26, 5, `${tagCol}28`, tagCol, 1.5);
+    drawRoundedRect(ctx, x + w - tw - 16, y + 9, tw, 24, 5, `${tagCol}28`, tagCol, 1.5);
     ctx.fillStyle = tagCol;
     ctx.textAlign = 'center';
     ctx.textBaseline = 'middle';
-    ctx.fillText(tagText, x + w - tw / 2 - 16, y + 24);
+    ctx.fillText(tagText, x + w - tw / 2 - 16, y + 22);
     ctx.textAlign = 'left';
     ctx.textBaseline = 'alphabetic';
   }
   ctx.restore();
 
-  // Mascot pedestal on inner edge (so P1 faces right toward P2, P2 faces left toward P1)
-  const mascotBoxSize = 152;
+  // Mascot pedestal on inner edge
+  const mascotBoxSize = 146;
   const mascotX = facing === 1 ? x + 18 : x + w - mascotBoxSize - 18;
-  const mascotY = y + 48;
+  const mascotY = y + 44;
   drawRoundedRect(ctx, mascotX, mascotY, mascotBoxSize, mascotBoxSize, 10, '#080C15', '#1E293B', 1.4);
 
   const glow = ctx.createRadialGradient(
@@ -699,7 +925,7 @@ function draw1v1SideCard(params: {
     8,
     mascotX + mascotBoxSize / 2,
     mascotY + mascotBoxSize / 2,
-    84,
+    80,
   );
   glow.addColorStop(0, `${palette.glow}3A`);
   glow.addColorStop(1, 'rgba(8, 12, 21, 0)');
@@ -708,7 +934,7 @@ function draw1v1SideCard(params: {
 
   const { pose, eyeOverride } = mascotPoseForOutcome(
     isWinner ? 'VICTORY' : side.outcome,
-    side.badges,
+    meta.badges,
   );
   ctx.save();
   ctx.imageSmoothingEnabled = false;
@@ -729,30 +955,53 @@ function draw1v1SideCard(params: {
   const infoW = w - mascotBoxSize - 54;
 
   ctx.save();
-  // Agent pill
+  // Agent pill + optional +N MODEL pill
   ctx.font = `700 12px ${FONT_DISPLAY}`;
-  const aW = Math.min(infoW, ctx.measureText(side.agentLabel).width + 20);
+  const agentTextW = ctx.measureText(side.agentLabel).width;
+  ctx.font = `700 10.5px ${FONT_MONO}`;
+  const exW = meta.extraModelsLabel ? ctx.measureText(meta.extraModelsLabel).width + 14 : 0;
+  const aW = Math.min(infoW - (exW ? exW + 6 : 0), agentTextW + 20);
   drawRoundedRect(ctx, infoX, mascotY + 2, aW, 24, 4, '#111827', palette.glow, 1.3);
   ctx.fillStyle = palette.highlight;
   ctx.textBaseline = 'middle';
-  ctx.fillText(side.agentLabel, infoX + 10, mascotY + 15);
+  ctx.font = `700 12px ${FONT_DISPLAY}`;
+  drawTruncatedText(ctx, side.agentLabel, infoX + 10, mascotY + 15, aW - 20);
 
-  // Clean model name
+  if (meta.extraModelsLabel) {
+    ctx.font = `700 10.5px ${FONT_MONO}`;
+    const exX = infoX + aW + 6;
+    if (exX + exW <= infoX + infoW) {
+      drawRoundedRect(
+        ctx,
+        exX,
+        mascotY + 2,
+        exW,
+        24,
+        4,
+        'rgba(0, 240, 255, 0.14)',
+        'rgba(0, 240, 255, 0.55)',
+        1.2,
+      );
+      ctx.fillStyle = '#38BDF8';
+      ctx.fillText(meta.extraModelsLabel, exX + 7, mascotY + 15);
+    }
+  }
+
+  // Fit the exact model ID beside the mascot.
   ctx.textBaseline = 'alphabetic';
   ctx.fillStyle = '#F8FAFC';
-  ctx.font = `700 25px ${FONT_DISPLAY}`;
-  drawTruncatedText(ctx, cleanModel, infoX, mascotY + 58, infoW);
+  drawModelId(ctx, meta.exactModel, infoX, mascotY + 54, infoW, 20, 13);
 
   // Match title (wrapped cleanly to 2 lines)
   ctx.fillStyle = '#94A3B8';
-  ctx.font = `600 15px ${FONT_DISPLAY}`;
-  drawWrappedTitle(ctx, title, infoX, mascotY + 84, infoW, 20, 2);
+  ctx.font = `600 14.5px ${FONT_DISPLAY}`;
+  drawWrappedTitle(ctx, meta.displayTitle, infoX, mascotY + 78, infoW, 19, 2);
 
-  // Comparative badges row
+  // Comparative + 1-SHOT badges row
   let bx = infoX;
-  const by = mascotY + 124;
+  const by = mascotY + 118;
   ctx.font = `700 11px ${FONT_DISPLAY}`;
-  for (const badge of side.badges.slice(0, 2)) {
+  for (const badge of meta.badges.slice(0, 3)) {
     const bc = badgeColor(badge);
     const bw = ctx.measureText(badge).width + 16;
     if (bx + bw > infoX + infoW) break;
@@ -773,20 +1022,20 @@ export function renderBattle1v1ShareCard(
   params: Battle1v1ShareCardParams,
 ): void {
   const { verdict, streamerMode } = params;
+  const p1Meta = resolveBattle1v1SideMeta(verdict.p1, streamerMode);
+  const p2Meta = resolveBattle1v1SideMeta(verdict.p2, streamerMode);
   const W = SHARE_CARD_WIDTH;
   const H = SHARE_CARD_HEIGHT;
 
   ctx.save();
   drawTacticalBackground(ctx, '#00F0FF', '#A78BFA');
 
-  // Outer chamfered broadcast card
   const frameX = 28;
   const frameY = 24;
   const frameW = W - 56;
   const frameH = H - 48;
   drawChamferRect(ctx, frameX, frameY, frameW, frameH, 24, '#121722', '#26354E', 2);
 
-  // Top split cyan/violet accent stripe
   const topGrad = ctx.createLinearGradient(frameX, frameY, frameX + frameW, frameY);
   topGrad.addColorStop(0, '#00F0FF');
   topGrad.addColorStop(0.5, '#10B981');
@@ -795,29 +1044,28 @@ export function renderBattle1v1ShareCard(
   ctx.fillRect(frameX + 2, frameY + 1, frameW - 26, 5);
 
   // Header row: Brand + Winner Headline + Private badge
-  const headerY = frameY + 22;
+  const headerY = frameY + 20;
   ctx.save();
   ctx.fillStyle = '#00F0FF';
   ctx.fillRect(frameX + 28, headerY + 6, 9, 9);
   ctx.font = `700 18px ${FONT_DISPLAY}`;
   ctx.fillText('CLUTCHCAST 1V1', frameX + 44, headerY + 17);
 
-  // Center verdict banner pill
   const headline =
     verdict.winner === 'p1'
-      ? `P1 WINS • ${streamerMode ? verdict.p1.privateModel : formatCleanModelName(verdict.p1.model)}`
+      ? `P1 WINS • ${p1Meta.exactModel}`
       : verdict.winner === 'p2'
-        ? `P2 WINS • ${streamerMode ? verdict.p2.privateModel : formatCleanModelName(verdict.p2.model)}`
+        ? `P2 WINS • ${p2Meta.exactModel}`
         : '1V1 DRAW';
   const headlineColor = verdict.winner === 'draw' ? '#F59E0B' : '#10B981';
-  ctx.font = `700 18px ${FONT_DISPLAY}`;
+  ctx.font = `700 17px ${FONT_DISPLAY}`;
   const headW = Math.min(480, ctx.measureText(headline).width + 44);
   drawRoundedRect(
     ctx,
     W / 2 - headW / 2,
     headerY - 2,
     headW,
-    34,
+    32,
     6,
     `${headlineColor}22`,
     headlineColor,
@@ -826,16 +1074,16 @@ export function renderBattle1v1ShareCard(
   ctx.fillStyle = headlineColor;
   ctx.textAlign = 'center';
   ctx.textBaseline = 'middle';
-  drawTruncatedText(ctx, headline, W / 2, headerY + 16, headW - 24);
+  drawTruncatedText(ctx, headline, W / 2, headerY + 15, headW - 24);
   ctx.restore();
 
   if (streamerMode) {
     drawPrivateLockBadge(ctx, frameX + frameW - 28, headerY);
   }
 
-  // Fighter Face-Off Row (P1 Left vs P2 Right with glowing VS medallion)
-  const cardY = frameY + 72;
-  const cardH = 224;
+  // Fighter Face-Off Row
+  const cardY = frameY + 66;
+  const cardH = 208;
   const sideW = 492;
   const p1X = frameX + 28;
   const p2X = frameX + frameW - 28 - sideW;
@@ -843,6 +1091,7 @@ export function renderBattle1v1ShareCard(
   draw1v1SideCard({
     ctx,
     side: verdict.p1,
+    meta: p1Meta,
     slotLabel: 'PLAYER 1',
     isWinner: verdict.winner === 'p1',
     isDraw: verdict.winner === 'draw',
@@ -852,12 +1101,12 @@ export function renderBattle1v1ShareCard(
     y: cardY,
     w: sideW,
     h: cardH,
-    streamerMode,
   });
 
   draw1v1SideCard({
     ctx,
     side: verdict.p2,
+    meta: p2Meta,
     slotLabel: 'PLAYER 2',
     isWinner: verdict.winner === 'p2',
     isDraw: verdict.winner === 'draw',
@@ -867,7 +1116,6 @@ export function renderBattle1v1ShareCard(
     y: cardY,
     w: sideW,
     h: cardH,
-    streamerMode,
   });
 
   // Center VS Medallion
@@ -883,29 +1131,42 @@ export function renderBattle1v1ShareCard(
   ctx.restore();
 
   // Verdict reason subtitle
-  const reasonY = cardY + cardH + 26;
+  const reasonY = cardY + cardH + 22;
   ctx.save();
   ctx.fillStyle = '#CBD5E1';
-  ctx.font = `600 15px ${FONT_MONO}`;
+  ctx.font = `600 14.5px ${FONT_MONO}`;
   ctx.textAlign = 'center';
   drawTruncatedText(ctx, verdict.reason, W / 2, reasonY, frameW - 96);
   ctx.restore();
 
-  // Direct Comparison Table (OUTCOME, COST, ERRORS, TIME)
+  // Direct Comparison Table (OUTCOME, PROMPTS, COST, ERRORS, TIME)
   const tableX = frameX + 28;
-  const tableY = reasonY + 18;
+  const tableY = reasonY + 14;
   const tableW = frameW - 56;
-  const rowH = 48;
-  const rowGap = 8;
+  const rowH = 42;
+  const rowGap = 7;
 
   const p1WinsOutcome = verdict.p1.outcome === 'VICTORY' && verdict.p2.outcome !== 'VICTORY';
   const p2WinsOutcome = verdict.p2.outcome === 'VICTORY' && verdict.p1.outcome !== 'VICTORY';
+  const p1FewerPrompts =
+    p1Meta.totalPrompts > 0 &&
+    p2Meta.totalPrompts > 0 &&
+    p1Meta.totalPrompts < p2Meta.totalPrompts;
+  const p2FewerPrompts =
+    p1Meta.totalPrompts > 0 &&
+    p2Meta.totalPrompts > 0 &&
+    p2Meta.totalPrompts < p1Meta.totalPrompts;
   const p1Cheaper = verdict.p1.totalCostUsd < verdict.p2.totalCostUsd;
   const p2Cheaper = verdict.p2.totalCostUsd < verdict.p1.totalCostUsd;
   const p1Cleaner = verdict.p1.totalErrors < verdict.p2.totalErrors;
   const p2Cleaner = verdict.p2.totalErrors < verdict.p1.totalErrors;
   const p1Faster = verdict.p1.durationMs < verdict.p2.durationMs;
   const p2Faster = verdict.p2.durationMs < verdict.p1.durationMs;
+
+  const formatPromptCell = (meta: Battle1v1SideCardMeta): string => {
+    if (meta.totalPrompts <= 0) return '—';
+    return meta.isOneShotPrompt ? `${meta.totalPrompts} · 1-SHOT` : String(meta.totalPrompts);
+  };
 
   const rows = [
     {
@@ -916,6 +1177,15 @@ export function renderBattle1v1ShareCard(
       p2Best: p2WinsOutcome,
       p1Color: outcomeAccent(verdict.p1.outcome),
       p2Color: outcomeAccent(verdict.p2.outcome),
+    },
+    {
+      label: 'PROMPTS',
+      p1Val: formatPromptCell(p1Meta),
+      p2Val: formatPromptCell(p2Meta),
+      p1Best: p1Meta.isOneShotPrompt || p1FewerPrompts,
+      p2Best: p2Meta.isOneShotPrompt || p2FewerPrompts,
+      p1Color: p1Meta.isOneShotPrompt ? '#00F0FF' : p1FewerPrompts ? '#10B981' : '#F8FAFC',
+      p2Color: p2Meta.isOneShotPrompt ? '#00F0FF' : p2FewerPrompts ? '#10B981' : '#F8FAFC',
     },
     {
       label: 'COST',
@@ -952,42 +1222,39 @@ export function renderBattle1v1ShareCard(
 
     if (row.p1Best) {
       ctx.fillStyle = '#10B981';
-      ctx.fillRect(tableX, ry + 6, 4, rowH - 12);
+      ctx.fillRect(tableX, ry + 5, 4, rowH - 10);
     }
     if (row.p2Best) {
       ctx.fillStyle = '#10B981';
-      ctx.fillRect(tableX + tableW - 4, ry + 6, 4, rowH - 12);
+      ctx.fillRect(tableX + tableW - 4, ry + 5, 4, rowH - 10);
     }
 
     const midY = ry + rowH / 2 + 1;
     ctx.save();
     ctx.textBaseline = 'middle';
 
-    // Center metric label pill
     const pillW = 148;
-    drawRoundedRect(ctx, W / 2 - pillW / 2, ry + 10, pillW, rowH - 20, 4, '#121722', '#26354E', 1);
+    drawRoundedRect(ctx, W / 2 - pillW / 2, ry + 8, pillW, rowH - 16, 4, '#121722', '#26354E', 1);
     ctx.fillStyle = '#8B9BB4';
-    ctx.font = `700 13px ${FONT_DISPLAY}`;
+    ctx.font = `700 12.5px ${FONT_DISPLAY}`;
     ctx.textAlign = 'center';
     ctx.fillText(row.label, W / 2, midY);
 
-    // P1 value (left-aligned toward center)
     ctx.textAlign = 'right';
     ctx.fillStyle = row.p1Color;
-    ctx.font = `700 20px ${FONT_MONO}`;
-    ctx.fillText(row.p1Val, W / 2 - pillW / 2 - 28, midY);
+    ctx.font = `700 18.5px ${FONT_MONO}`;
+    ctx.fillText(row.p1Val, W / 2 - pillW / 2 - 26, midY);
 
-    // P2 value (right-aligned from center)
     ctx.textAlign = 'left';
     ctx.fillStyle = row.p2Color;
-    ctx.font = `700 20px ${FONT_MONO}`;
-    ctx.fillText(row.p2Val, W / 2 + pillW / 2 + 28, midY);
+    ctx.font = `700 18.5px ${FONT_MONO}`;
+    ctx.fillText(row.p2Val, W / 2 + pillW / 2 + 26, midY);
 
     ctx.restore();
   });
 
   // Footer
-  const footerY = frameY + frameH - 22;
+  const footerY = frameY + frameH - 18;
   ctx.save();
   ctx.fillStyle = '#64748B';
   ctx.font = `600 12px ${FONT_MONO}`;
@@ -1012,10 +1279,12 @@ export function renderBattle1v1ShareCard(
   ctx.restore();
 }
 
-function canvasToPngBlob(canvas: HTMLCanvasElement): Promise<Blob> {
+function canvasToPngBlob(canvas: HTMLCanvasElement, signal?: AbortSignal): Promise<Blob> {
   return new Promise<Blob>((resolve, reject) => {
     canvas.toBlob((blob) => {
-      if (blob) {
+      if (signal?.aborted) {
+        reject(signal.reason);
+      } else if (blob) {
         resolve(blob);
       } else {
         reject(new Error('Could not encode PNG Share Card.'));
@@ -1024,7 +1293,11 @@ function canvasToPngBlob(canvas: HTMLCanvasElement): Promise<Blob> {
   });
 }
 
-export async function generateSoloShareCardBlob(params: SoloShareCardParams): Promise<Blob> {
+export async function generateSoloShareCardBlob(
+  params: SoloShareCardParams,
+  signal?: AbortSignal,
+): Promise<Blob> {
+  signal?.throwIfAborted();
   const canvas = document.createElement('canvas');
   canvas.width = SHARE_CARD_WIDTH;
   canvas.height = SHARE_CARD_HEIGHT;
@@ -1033,12 +1306,14 @@ export async function generateSoloShareCardBlob(params: SoloShareCardParams): Pr
     throw new Error('Canvas 2D context unavailable.');
   }
   renderSoloShareCard(ctx, params);
-  return canvasToPngBlob(canvas);
+  return canvasToPngBlob(canvas, signal);
 }
 
 export async function generateBattle1v1ShareCardBlob(
   params: Battle1v1ShareCardParams,
+  signal?: AbortSignal,
 ): Promise<Blob> {
+  signal?.throwIfAborted();
   const canvas = document.createElement('canvas');
   canvas.width = SHARE_CARD_WIDTH;
   canvas.height = SHARE_CARD_HEIGHT;
@@ -1047,7 +1322,7 @@ export async function generateBattle1v1ShareCardBlob(
     throw new Error('Canvas 2D context unavailable.');
   }
   renderBattle1v1ShareCard(ctx, params);
-  return canvasToPngBlob(canvas);
+  return canvasToPngBlob(canvas, signal);
 }
 
 export function downloadPngBlob(blob: Blob, filename: string): void {

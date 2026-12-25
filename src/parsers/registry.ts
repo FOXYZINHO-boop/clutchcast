@@ -24,8 +24,8 @@ export class UnrecognizedLogError extends Error {
  */
 const REGISTERED_PARSERS: AgentParser[] = [
   codexParser,
-  geminiParser,
   cursorParser,
+  geminiParser,
   claudeCodeParser,
 ];
 
@@ -48,8 +48,8 @@ export function detectParser(rawContent: string, _fileName?: string): AgentParse
 
   // Check specific structural parsers first
   if (codexParser.canParse(rawContent)) return codexParser;
-  if (geminiParser.canParse(rawContent)) return geminiParser;
   if (cursorParser.canParse(rawContent)) return cursorParser;
+  if (geminiParser.canParse(rawContent)) return geminiParser;
 
   // Check Claude Code by content signature (omit fileName so arbitrary .jsonl isn't misclassified)
   if (claudeCodeParser.canParse(rawContent)) return claudeCodeParser;

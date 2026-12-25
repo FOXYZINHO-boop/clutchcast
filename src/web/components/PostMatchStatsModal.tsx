@@ -2,9 +2,11 @@ import { useMemo } from 'react';
 import {
   BarChart3,
   Coins,
+  Cpu,
   FileCode2,
   Flame,
   Globe,
+  MessageSquare,
   Plug,
   Share2,
   ShieldCheck,
@@ -19,7 +21,8 @@ import {
   type ReasoningEffort,
   type ToolRankItem,
 } from '../../core/index.js';
-import { OutcomeBadge } from './BadgePill.js';
+import { resolveExactModel, resolveModelsUsed } from '../utils/displayHelpers.js';
+import { OneShotPromptBadge, OutcomeBadge } from './BadgePill.js';
 
 interface PostMatchStatsModalProps {
   replay: MatchReplay;
@@ -63,6 +66,8 @@ export function PostMatchStatsModal({
   onShareCard,
 }: PostMatchStatsModalProps) {
   const stats = useMemo(() => computePostMatchStats(replay), [replay]);
+  const primaryModel = resolveExactModel(replay);
+  const modelsUsed = useMemo(() => resolveModelsUsed(replay), [replay]);
   const maxHotspotTouches = Math.max(1, stats.hotspots[0]?.touches ?? 1);
   const maxToolCount = Math.max(1, stats.topTools[0]?.count ?? 1);
 
@@ -85,8 +90,12 @@ export function PostMatchStatsModal({
               POST-MATCH STATS
             </h2>
             <OutcomeBadge outcome={replay.outcome} />
-            <span className="font-mono-tech hidden text-xs text-[#8B9BB4] sm:inline">
-              {replay.cleanModelName} • {replay.agentLabel}
+            {stats.isOneShotPrompt && <OneShotPromptBadge />}
+            <span
+              title={primaryModel}
+              className="font-mono-tech hidden max-w-[240px] truncate text-xs text-[#8B9BB4] sm:inline"
+            >
+              {primaryModel} • {replay.agentLabel}
             </span>
           </div>
           <button
@@ -102,7 +111,23 @@ export function PostMatchStatsModal({
         {/* Scrollable Scoreboard Content */}
         <div className="action-log-scroll min-h-0 flex-1 space-y-4 overflow-y-auto p-5">
           {/* 1. Efficiency Scoreboard Cards */}
-          <div className="grid grid-cols-2 gap-3 sm:grid-cols-4">
+          <div className="grid grid-cols-2 gap-3 sm:grid-cols-5">
+            <div className="border border-[#222B3C] bg-[#0B0E14] p-3">
+              <div className="font-display flex items-center gap-1.5 text-[10px] font-bold tracking-widest text-[#8B9BB4] uppercase">
+                <MessageSquare className="h-3.5 w-3.5 text-[#00F0FF]" />
+                PROMPTS
+              </div>
+              <div className="mt-1 flex items-center gap-2">
+                <span className="font-display text-2xl font-bold text-[#F8FAFC]">
+                  {stats.totalPrompts}
+                </span>
+                {stats.isOneShotPrompt && <OneShotPromptBadge compact />}
+              </div>
+              <div className="font-mono-tech text-[10px] text-[#8B9BB4]">
+                {stats.totalPrompts === 1 ? 'Single prompt' : 'Human prompts'}
+              </div>
+            </div>
+
             <div className="border border-[#222B3C] bg-[#0B0E14] p-3">
               <div className="font-display flex items-center gap-1.5 text-[10px] font-bold tracking-widest text-[#8B9BB4] uppercase">
                 <Users className="h-3.5 w-3.5 text-[#C084FC]" />
@@ -149,6 +174,25 @@ export function PostMatchStatsModal({
               <div className="font-mono-tech text-[10px] text-[#8B9BB4]">
                 {stats.totalTokens.toLocaleString('en-US')} tokens
               </div>
+            </div>
+          </div>
+
+          {/* Models Used Strip */}
+          <div className="flex flex-wrap items-center gap-2 border border-[#222B3C] bg-[#0B0E14] px-3.5 py-2">
+            <span className="font-display inline-flex items-center gap-1.5 text-[10px] font-bold tracking-widest text-[#8B9BB4] uppercase">
+              <Cpu className="h-3.5 w-3.5 text-[#00F0FF]" />
+              MODELS USED ({modelsUsed.length})
+            </span>
+            <div className="flex flex-wrap items-center gap-1.5">
+              {modelsUsed.map((modelId) => (
+                <span
+                  key={modelId}
+                  title={modelId}
+                  className="font-mono-tech max-w-[220px] truncate border border-[#00F0FF]/35 bg-[#00F0FF]/10 px-2 py-0.5 text-[11px] font-semibold text-[#E0F2FE]"
+                >
+                  {modelId}
+                </span>
+              ))}
             </div>
           </div>
 

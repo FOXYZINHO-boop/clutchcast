@@ -9,6 +9,9 @@ export default defineConfig({
     outDir: 'dist/web',
     emptyOutDir: true,
     sourcemap: false,
+    rollupOptions: {
+      output: { manualChunks: { react: ['react', 'react-dom/client'] } },
+    },
   },
   server: {
     port: 5173,

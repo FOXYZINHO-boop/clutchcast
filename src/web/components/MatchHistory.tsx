@@ -17,23 +17,35 @@ import {
   Upload,
   X,
 } from 'lucide-react';
-import { isTinyChat, type MatchOutcome, type MatchSummary } from '../../core/index.js';
+import { isLiveMatch } from '../../core/liveActivity.js';
+import type { MatchOutcome, MatchSummary } from '../../core/index.js';
 import { getMascotPalette, type MascotMood } from '../sprites/index.js';
 import {
   computeAgentCounts,
   computeAvailableModels,
+  computeAvailableProjects,
   computeSourceCounts,
   computeTagCounts,
   filterAndSortMatches,
+  isTinyHistoryMatch,
   SOURCE_FILTER_KEYS,
   type AgentFilterKey,
   type MatchFilterContext,
   type MatchFilterState,
+  type MatchPeriod,
   type SortOption,
   type SourceFilter,
   type TagFilterKey,
 } from '../utils/matchFilters.js';
-import { HighlightBadgePill, OutcomeBadge } from './BadgePill.js';
+import {
+  formatExtraModelsBadge,
+  isOneShotMatch,
+  resolveDisplayTitle,
+  resolveExactModel,
+  resolveModelsUsed,
+  resolveTotalPrompts,
+} from '../utils/displayHelpers.js';
+import { HighlightBadgePill, OneShotPromptBadge, OutcomeBadge } from './BadgePill.js';
 import { MascotPortraitCanvas } from './FighterCard.js';
 
 interface MatchHistoryProps {
@@ -44,6 +56,8 @@ interface MatchHistoryProps {
   streamerMode: boolean;
   customTitles: Record<string, string>;
   favorites: Set<string>;
+  hideTinyChatsDefault?: boolean;
+  minimumTurns?: 1 | 2 | 3;
   onSelectMatch: (id: string) => void;
   onRenameMatch: (matchId: string, title: string) => void;
   onToggleFavorite: (matchId: string) => void;
@@ -127,6 +141,8 @@ export function MatchHistory({
   streamerMode,
   customTitles,
   favorites,
+  hideTinyChatsDefault,
+  minimumTurns = 1,
   onSelectMatch,
   onRenameMatch,
   onToggleFavorite,
@@ -137,12 +153,14 @@ export function MatchHistory({
 }: MatchHistoryProps) {
   const [sourceFilter, setSourceFilter] = useState<SourceFilter>('all');
   const [agentFilter, setAgentFilter] = useState<AgentFilterKey>('all');
-  const [modelFilter, setModelFilter] = useState<string>('all');
+  const [modelFilter, setModelFilter] = useState('all');
+  const [projectFilter, setProjectFilter] = useState('');
+  const [periodFilter, setPeriodFilter] = useState<MatchPeriod>('all');
   const [activeTags, setActiveTags] = useState<Set<TagFilterKey>>(() => new Set());
   const [searchQuery, setSearchQuery] = useState<string>('');
   const [sortBy, setSortBy] = useState<SortOption>('newest');
-  const [hideTinyChats, setHideTinyChats] = useState<boolean>(true);
-  const [userToggledTiny, setUserToggledTiny] = useState<boolean>(false);
+  const [tinyOverride, setTinyOverride] = useState<boolean>();
+  const [clock, setClock] = useState(Date.now);
 
   const [editingMatchId, setEditingMatchId] = useState<string | null>(null);
   const [editingDraft, setEditingDraft] = useState<string>('');
@@ -151,23 +169,40 @@ export function MatchHistory({
   const [uploadError, setUploadError] = useState<string | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
 
-  const tinyMatchCount = useMemo(
-    () => matches.filter((m) => isTinyChat(m)).length,
-    [matches],
-  );
-  const hasNonTinyMatch = matches.length > tinyMatchCount;
-
-  // Default Hide tiny chats to ON whenever at least one non-tiny match exists
   useEffect(() => {
-    if (!userToggledTiny) {
-      setHideTinyChats(hasNonTinyMatch);
-    }
-  }, [hasNonTinyMatch, userToggledTiny]);
+    setClock(Date.now());
+  }, [matches]);
 
-  const availableModels = useMemo(
-    () => computeAvailableModels(matches, hideTinyChats),
-    [matches, hideTinyChats],
+  // Recompute relative dates at local midnight and live badges on timeout.
+  useEffect(() => {
+    const midnight = new Date(clock);
+    midnight.setHours(24, 0, 0, 0);
+    const nextExpiry = matches.reduce((earliest, match) => (
+      match.liveUntil && isLiveMatch(match, clock) ? Math.min(earliest, match.liveUntil) : earliest
+    ), midnight.getTime());
+    const timer = window.setTimeout(() => setClock(Date.now()), Math.max(1, nextExpiry - Date.now()));
+    return () => window.clearTimeout(timer);
+  }, [matches, clock]);
+
+  useEffect(() => {
+    setTinyOverride(undefined);
+  }, [hideTinyChatsDefault, minimumTurns]);
+
+  const tinyMatchCount = useMemo(
+    () => matches.filter((match) => isTinyHistoryMatch(match, minimumTurns, clock)).length,
+    [matches, minimumTurns, clock],
   );
+  const defaultHideTiny = hideTinyChatsDefault ?? (matches.length > tinyMatchCount);
+  const hideTinyChats = tinyOverride ?? defaultHideTiny;
+  const availableModels = useMemo(
+    () => computeAvailableModels(matches, hideTinyChats, minimumTurns, clock),
+    [matches, hideTinyChats, minimumTurns, clock],
+  );
+  const availableProjects = useMemo(() => computeAvailableProjects(matches), [matches]);
+
+  useEffect(() => {
+    if (projectFilter && !availableProjects.includes(projectFilter) && !loading) setProjectFilter('');
+  }, [availableProjects, loading, projectFilter]);
 
   // Reset stale model filter if model list changes and selected model no longer exists
   useEffect(() => {
@@ -181,17 +216,31 @@ export function MatchHistory({
       sourceFilter,
       agentFilter,
       modelFilter,
+      projectFilter,
+      periodFilter,
+      minimumTurns,
       activeTags,
       searchQuery,
       hideTinyChats,
       sortBy,
     }),
-    [sourceFilter, agentFilter, modelFilter, activeTags, searchQuery, hideTinyChats, sortBy],
+    [
+      sourceFilter,
+      agentFilter,
+      modelFilter,
+      projectFilter,
+      periodFilter,
+      minimumTurns,
+      activeTags,
+      searchQuery,
+      hideTinyChats,
+      sortBy,
+    ],
   );
 
   const filterCtx: MatchFilterContext = useMemo(
-    () => ({ customTitles, favorites }),
-    [customTitles, favorites],
+    () => ({ customTitles, favorites, streamerMode, now: clock }),
+    [customTitles, favorites, streamerMode, clock],
   );
 
   const sourceCounts = useMemo(
@@ -230,6 +279,10 @@ export function MatchHistory({
     sourceFilter !== 'all' ||
     agentFilter !== 'all' ||
     modelFilter !== 'all' ||
+    projectFilter !== '' ||
+    periodFilter !== 'all' ||
+    sortBy !== 'newest' ||
+    hideTinyChats !== defaultHideTiny ||
     activeTags.size > 0 ||
     searchQuery.trim().length > 0;
 
@@ -237,13 +290,17 @@ export function MatchHistory({
     setSourceFilter('all');
     setAgentFilter('all');
     setModelFilter('all');
+    setProjectFilter('');
+    setPeriodFilter('all');
+    setSortBy('newest');
+    setTinyOverride(undefined);
     setActiveTags(new Set());
     setSearchQuery('');
   };
 
   const startRename = (match: MatchSummary) => {
     setEditingMatchId(match.id);
-    setEditingDraft(customTitles[match.id] ?? match.title);
+    setEditingDraft(resolveDisplayTitle(match, streamerMode, customTitles[match.id]));
   };
 
   const commitRename = (matchId: string) => {
@@ -405,7 +462,7 @@ export function MatchHistory({
               type="search"
               value={searchQuery}
               onChange={(e) => setSearchQuery(e.target.value)}
-              placeholder="Search titles, agents, models, badges…"
+              placeholder="Search titles, agents, projects, badges…"
               aria-label="Search matches"
               className="font-mono-tech w-full border border-[#222B3C] bg-[#0B0E14] py-1.5 pr-3 pl-8 text-xs text-[#F8FAFC] placeholder-[#8B9BB4]/70 focus:border-[#00F0FF] focus:outline-none"
             />
@@ -426,6 +483,31 @@ export function MatchHistory({
           </select>
 
           <select
+            aria-label="Filter by project"
+            value={projectFilter}
+            onChange={(e) => setProjectFilter(e.target.value)}
+            className="font-mono-tech max-w-full border border-[#222B3C] bg-[#0B0E14] px-2.5 py-1.5 text-xs text-[#F8FAFC] focus:border-[#00F0FF] focus:outline-none"
+          >
+            <option value="">All Projects</option>
+            {availableProjects.map((project) => (
+              <option key={project} value={project}>
+                {project}
+              </option>
+            ))}
+          </select>
+
+          <select
+            aria-label="Filter by date"
+            value={periodFilter}
+            onChange={(e) => setPeriodFilter(e.target.value as MatchPeriod)}
+            className="font-mono-tech border border-[#222B3C] bg-[#0B0E14] px-2.5 py-1.5 text-xs text-[#F8FAFC] focus:border-[#00F0FF] focus:outline-none"
+          >
+            <option value="all">All Time</option>
+            <option value="today">Today</option>
+            <option value="last-7-days">Last 7 Days</option>
+          </select>
+
+          <select
             aria-label="Sort matches"
             value={sortBy}
             onChange={(e) => setSortBy(e.target.value as SortOption)}
@@ -441,10 +523,7 @@ export function MatchHistory({
             type="button"
             role="switch"
             aria-checked={hideTinyChats}
-            onClick={() => {
-              setUserToggledTiny(true);
-              setHideTinyChats((prev) => !prev);
-            }}
+            onClick={() => setTinyOverride(!hideTinyChats)}
             className={`chamfer-sm font-display inline-flex items-center gap-1.5 border px-2.5 py-1.5 text-[11px] font-bold tracking-wider uppercase transition-colors ${
               hideTinyChats
                 ? 'border-[#00F0FF]/60 bg-[#00F0FF]/12 text-[#00F0FF]'
@@ -514,7 +593,7 @@ export function MatchHistory({
               onClick={resetAllFilters}
               className="font-display text-[10px] font-bold tracking-wider text-[#00F0FF] uppercase hover:underline"
             >
-              Clear filters
+              Clear all filters
             </button>
           )}
         </div>
@@ -540,15 +619,6 @@ export function MatchHistory({
             <strong className="text-[#F8FAFC]">Hide tiny chats</strong>, or dropping an agent log
             file above.
           </p>
-          {hasActiveFilters && (
-            <button
-              type="button"
-              onClick={resetAllFilters}
-              className="chamfer-btn font-display border border-[#00F0FF] bg-[#00F0FF]/15 px-4 py-1.5 text-xs font-bold tracking-widest text-[#00F0FF] uppercase transition-colors hover:bg-[#00F0FF] hover:text-[#0B0E14]"
-            >
-              Clear filters
-            </button>
-          )}
         </div>
       ) : (
         <div key="match-grid" className="grid gap-4 md:grid-cols-2 lg:grid-cols-3">
@@ -559,7 +629,11 @@ export function MatchHistory({
               seenKeyCounts.set(match.id, seen + 1);
               const cardKey = seen === 0 ? match.id : `${match.id}::dup-${seen}`;
               const palette = getMascotPalette(match.mascotId);
-              const effectiveTitle = customTitles[match.id] || match.title;
+              const effectiveTitle = resolveDisplayTitle(match, streamerMode, customTitles[match.id]);
+              const exactModel = resolveExactModel(match);
+              const extraModels = formatExtraModelsBadge(resolveModelsUsed(match));
+              const totalPrompts = resolveTotalPrompts(match);
+              const oneShotPrompt = isOneShotMatch(match);
               const isFavorite = favorites.has(match.id);
               const isEditing = editingMatchId === match.id;
 
@@ -577,6 +651,14 @@ export function MatchHistory({
                       >
                         {match.source}
                       </span>
+                      {isLiveMatch(match, clock) && (
+                        <span
+                          title="Recently active · Live Spectator"
+                          className="font-display shrink-0 border border-[#FF3B5C]/50 bg-[#FF3B5C]/15 px-1.5 py-0.5 text-[10px] font-bold tracking-wider text-[#FF8AA1]"
+                        >
+                          LIVE
+                        </span>
+                      )}
                       <span className="font-mono-tech truncate text-[10px] text-[#8B9BB4]">
                         {match.projectName}
                       </span>
@@ -602,7 +684,7 @@ export function MatchHistory({
                     </div>
                   </div>
 
-                  {/* Fighter Portrait + Clean Model Name + Agent Label */}
+                  {/* Fighter Portrait + Exact Model Name + Agent Label */}
                   <div className="mt-3 flex items-center gap-3">
                     <MascotPortraitCanvas
                       mascotId={match.mascotId}
@@ -611,19 +693,39 @@ export function MatchHistory({
                       className="border border-[#222B3C]"
                     />
                     <div className="min-w-0 flex-1">
-                      <div className="font-display truncate text-sm font-bold tracking-wider text-[#F8FAFC] uppercase">
-                        {match.cleanModelName}
+                      <div className="flex min-w-0 items-center gap-1.5">
+                        <div
+                          title={exactModel}
+                          className="font-mono-tech truncate text-xs font-bold tracking-wide text-[#F8FAFC] sm:text-sm"
+                        >
+                          {exactModel}
+                        </div>
+                        {extraModels && (
+                          <span
+                            title={extraModels.tooltip}
+                            className="font-mono-tech shrink-0 border border-[#00F0FF]/40 bg-[#00F0FF]/10 px-1 py-0 text-[9px] font-semibold text-[#00F0FF]"
+                          >
+                            {extraModels.label}
+                          </span>
+                        )}
                       </div>
-                      <span
-                        className="font-mono-tech mt-0.5 inline-block border px-1.5 py-0.5 text-[10px] font-semibold tracking-wider uppercase"
-                        style={{
-                          borderColor: `${palette.glow}66`,
-                          backgroundColor: `${palette.glow}18`,
-                          color: palette.accentBright,
-                        }}
-                      >
-                        {match.agentLabel}
-                      </span>
+                      <div className="mt-0.5 flex flex-wrap items-center gap-1.5">
+                        <span
+                          className="font-mono-tech inline-block border px-1.5 py-0.5 text-[10px] font-semibold tracking-wider uppercase"
+                          style={{
+                            borderColor: `${palette.glow}66`,
+                            backgroundColor: `${palette.glow}18`,
+                            color: palette.accentBright,
+                          }}
+                        >
+                          {match.agentLabel}
+                        </span>
+                        {totalPrompts > 0 && (
+                          <span className="font-mono-tech border border-[#222B3C] bg-[#0B0E14] px-1.5 py-0.5 text-[9.5px] font-semibold text-[#8B9BB4] uppercase">
+                            PROMPTS: {totalPrompts}
+                          </span>
+                        )}
+                      </div>
                     </div>
                   </div>
 
@@ -684,13 +786,14 @@ export function MatchHistory({
 
                   {/* Highlight Badges */}
                   <div className="mt-2.5 flex min-h-[24px] flex-wrap gap-1.5">
+                    {oneShotPrompt && <OneShotPromptBadge />}
                     {match.badges.length > 0 ? (
                       match.badges.map((badge) => <HighlightBadgePill key={badge} badge={badge} />)
-                    ) : (
+                    ) : !oneShotPrompt ? (
                       <span className="font-mono-tech text-[10px] text-[#8B9BB4]/70">
                         STANDARD RUN
                       </span>
-                    )}
+                    ) : null}
                   </div>
                 </div>
 

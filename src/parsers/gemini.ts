@@ -1,11 +1,15 @@
 import { previewJsonl } from './preview.js';
+import { initialTimestamp, parseTimestamp } from './timestamp.js';
+import { isSyntheticMessage, readHumanMessage } from './message.js';
 import {
   calculateTokenCostUsd,
   detectHighlights,
   estimateReasoningEffort,
+  extractConversationTitle,
   formatCleanModelName,
   formatHighlightLabel,
   generateMatchTitle,
+  SessionModelTracker,
   stripAbsolutePrefix,
   type AgentEvent,
   type MatchOutcome,
@@ -65,17 +69,6 @@ function shortBaseName(filePath: string): string {
   const norm = filePath.replace(/\\/g, '/');
   const idx = norm.lastIndexOf('/');
   return idx >= 0 ? norm.slice(idx + 1) : norm;
-}
-
-function parseTimestamp(raw: unknown, fallbackMs: number): number {
-  if (typeof raw === 'number' && Number.isFinite(raw)) {
-    return raw < 1e12 ? Math.round(raw * 1000) : Math.round(raw);
-  }
-  if (typeof raw === 'string' && raw.trim()) {
-    const parsed = Date.parse(raw);
-    if (!Number.isNaN(parsed)) return parsed;
-  }
-  return fallbackMs;
 }
 
 function titleCase(word: string): string {
@@ -257,8 +250,9 @@ export class GeminiParser implements AgentParser {
   public parse(rawContent: string, options: ParseOptions = {}): MatchReplay {
     const trimmed = rawContent.trim();
     let sessionId = options.id ?? '';
-    let model = 'gemini-2.5-pro';
+    const modelTracker = new SessionModelTracker();
     let cwd: string | undefined;
+    let metaTitle: string | undefined = options.title;
     let isAntigravity = false;
     let malformedLines = 0;
 
@@ -270,7 +264,10 @@ export class GeminiParser implements AgentParser {
         const root = asRecord(JSON.parse(trimmed));
         if (root && Array.isArray(root.messages)) {
           if (!sessionId && asString(root.sessionId)) sessionId = asString(root.sessionId)!;
-          if (asString(root.model)) model = asString(root.model)!;
+          if (!metaTitle && (asString(root.title) || asString(root.summary))) {
+            metaTitle = asString(root.title) || asString(root.summary);
+          }
+          if (asString(root.model)) modelTracker.record(asString(root.model));
           if (asString(root.cwd)) cwd = asString(root.cwd);
           const metaHint = [
             asString(root.agent),
@@ -287,6 +284,13 @@ export class GeminiParser implements AgentParser {
             const rec = asRecord(m);
             if (rec) messages.push(rec);
           }
+          parsedWhole = true;
+        } else if (root && trimmed.includes('\n')) {
+          // A formatted single record cannot be read one line at a time.
+          if (!sessionId && asString(root.sessionId)) sessionId = asString(root.sessionId)!;
+          cwd = asString(root.cwd);
+          if (isAntigravityTranscriptRecord(root)) isAntigravity = true;
+          messages.push(root);
           parsedWhole = true;
         }
       } catch {
@@ -306,7 +310,9 @@ export class GeminiParser implements AgentParser {
           }
           if (!sessionId && asString(rec.sessionId)) sessionId = asString(rec.sessionId)!;
           if (!cwd && asString(rec.cwd)) cwd = asString(rec.cwd);
-          if (asString(rec.model)) model = asString(rec.model)!;
+          if (!metaTitle && rec.role === undefined && (rec.type === undefined || rec.type === 'session_meta')) {
+            metaTitle = asString(rec.title) || asString(rec.summary);
+          }
           if (isAntigravityTranscriptRecord(rec)) isAntigravity = true;
           const hint = `${asString(rec.agent) ?? ''} ${asString(rec.source) ?? ''} ${asString(rec.client) ?? ''}`.toLowerCase();
           if (hint.includes('antigravity')) isAntigravity = true;
@@ -317,16 +323,13 @@ export class GeminiParser implements AgentParser {
       }
     }
 
-    if (rawContent.toLowerCase().includes('antigravity')) {
-      isAntigravity = true;
-    }
-
     const rawEvents: Omit<AgentEvent, 'offsetMs'>[] = [];
     const seenFiles = new Set<string>();
     const editedOrCreatedFiles = new Set<string>();
     const seenUsageByMsgId = new Map<string, TokenUsage>();
 
     let firstPrompt: string | undefined;
+    let promptCount = 0;
     let currentTurn = 0;
     let eventCounter = 0;
     let subagentCounter = 0;
@@ -383,7 +386,43 @@ export class GeminiParser implements AgentParser {
     };
 
     const pushEvent = (ev: Omit<AgentEvent, 'id' | 'offsetMs'>): void => {
-      rawEvents.push({ id: nextId(), ...ev });
+      const activeModel = modelTracker.current();
+      rawEvents.push({
+        id: nextId(),
+        ...(activeModel && ev.model === undefined ? { model: activeModel } : {}),
+        ...ev,
+      });
+    };
+
+    let previousAntigravityPrompt: { text: string; fromSystem: boolean } | undefined;
+
+    const recordHumanPrompt = (rawText: string, fromSystem = false): void => {
+      if (!rawText) return;
+      if (isAntigravity) {
+        const text = rawText.trim().replace(/\s+/g, ' ');
+        if (previousAntigravityPrompt?.text === text && previousAntigravityPrompt.fromSystem !== fromSystem) {
+          previousAntigravityPrompt = undefined;
+          return;
+        }
+        previousAntigravityPrompt = { text, fromSystem };
+      }
+      promptCount += 1;
+      currentTurn += 1;
+      const cleanedPrompt = truncate(rawText, 220);
+      if (!firstPrompt) firstPrompt = rawText.trim().slice(0, 4_000);
+      pushEvent({
+        type: 'USER_PROMPT',
+        timestamp: lastTimestampMs,
+        turn: currentTurn,
+        promptIndex: promptCount,
+        isFollowUp: promptCount >= 2,
+        summary: promptCount === 1 ? 'Prompt #1' : `Follow-up #${promptCount}`,
+        detail: cleanedPrompt,
+        reasoningEffort: 'low',
+        cumulativeCostUsd: stats.totalCostUsd,
+        cumulativeTokens: stats.totalTokens,
+        severity: 'info',
+      });
     };
 
     const isRecentFail = (): boolean =>
@@ -391,7 +430,12 @@ export class GeminiParser implements AgentParser {
 
     for (const msg of messages) {
       const fallbackTs = hasExplicitStartTs ? lastTimestampMs + 1_200 : Date.now();
-      const ts = parseTimestamp(msg.timestamp ?? msg.created_at, fallbackTs);
+      const parsedTs = parseTimestamp(msg.timestamp ?? msg.created_at, NaN);
+      const ts = Number.isFinite(parsedTs)
+        ? parsedTs
+        : hasExplicitStartTs
+          ? fallbackTs
+          : initialTimestamp(messages, (item) => item.timestamp ?? item.created_at, fallbackTs);
       if (!hasExplicitStartTs) {
         startTimestampMs = ts;
         lastTimestampMs = ts;
@@ -401,27 +445,20 @@ export class GeminiParser implements AgentParser {
       }
 
       const msgModel = asString(msg.model);
-      if (msgModel) model = msgModel;
+      if (msgModel) modelTracker.record(msgModel);
 
       const msgType = asString(msg.type) ?? asString(msg.role) ?? '';
 
       // Handle Antigravity transcript.jsonl step types
-      if (msgType === 'USER_INPUT' || msgType === 'USER_MESSAGE') {
-        const text = extractMessageText(msg.content);
-        if (text.trim()) {
-          currentTurn += 1;
-          if (!firstPrompt) firstPrompt = truncate(text, 220);
-        }
+      if (msgType === 'USER_INPUT' || msgType === 'USER_MESSAGE' || msgType === 'user') {
+        if (!isSyntheticMessage(msg)) recordHumanPrompt(readHumanMessage(msg.content ?? msg.parts ?? msg.text));
         continue;
       }
 
       if (msgType === 'SYSTEM_MESSAGE') {
-        const text = extractMessageText(msg.content);
+        const text = extractMessageText(msg.content ?? msg.text ?? msg.parts);
         const userReqMatch = text.match(/<USER_REQUEST>([\s\S]*?)<\/USER_REQUEST>/i);
-        if (userReqMatch?.[1]?.trim()) {
-          currentTurn += 1;
-          if (!firstPrompt) firstPrompt = truncate(userReqMatch[1], 220);
-        }
+        if (isAntigravity && userReqMatch?.[1]) recordHumanPrompt(readHumanMessage(userReqMatch[1]), true);
         continue;
       }
 
@@ -520,16 +557,7 @@ export class GeminiParser implements AgentParser {
         continue;
       }
 
-      if (msgType === 'user') {
-        const text = extractMessageText(msg.content);
-        if (text.trim()) {
-          currentTurn += 1;
-          if (!firstPrompt) firstPrompt = truncate(text, 220);
-        }
-        continue;
-      }
-
-      if (msgType === 'info' && /cancel|interrupt|abort/i.test(extractMessageText(msg.content))) {
+      if (msgType === 'info' && /cancel|interrupt|abort/i.test(extractMessageText(msg.content ?? msg.text))) {
         interrupted = true;
         continue;
       }
@@ -540,12 +568,13 @@ export class GeminiParser implements AgentParser {
         msgType === 'assistant' ||
         msgType === 'PLANNER_RESPONSE'
       ) {
+        previousAntigravityPrompt = undefined;
         stepSequence += 1;
         if (currentTurn === 0) currentTurn = 1;
 
         const thoughtsText =
           extractThoughtsText(msg.thoughts) || asString(msg.thinking) || '';
-        const bodyText = extractMessageText(msg.content);
+        const bodyText = extractMessageText(msg.content ?? msg.text ?? msg.parts);
         if (bodyText.trim().length >= 40) {
           substantiveTextCount += 1;
           lastSubstantiveStep = stepSequence;
@@ -608,7 +637,7 @@ export class GeminiParser implements AgentParser {
           );
 
           if (total > 0) {
-            const costUsd = calculateTokenCostUsd(delta, model);
+            const costUsd = calculateTokenCostUsd(delta, modelTracker.current());
             stats.inputTokens += delta.input;
             stats.outputTokens += delta.output;
             stats.cacheReadTokens += delta.cacheRead ?? 0;
@@ -1040,6 +1069,8 @@ export class GeminiParser implements AgentParser {
 
     stats.turns = Math.max(currentTurn, rawEvents.length > 0 ? 1 : 0);
     stats.filesTouched = seenFiles.size;
+    stats.totalPrompts = promptCount;
+    stats.followUps = Math.max(0, promptCount - 1);
 
     const finalTimestampMs = Math.max(startTimestampMs + 1_000, lastTimestampMs + 1_000);
 
@@ -1146,21 +1177,29 @@ export class GeminiParser implements AgentParser {
 
     const resolvedId = sessionId || `gemini-${startTimestampMs}`;
     const resolvedProject = options.projectName?.trim() || (cwd ? shortBaseName(cwd) : 'gemini-workspace');
+    const titleInput = {
+      id: resolvedId,
+      outcome,
+      badges,
+      stats,
+      events: withHighlights,
+      firstPrompt,
+    };
     const resolvedTitle =
-      options.title ||
-      generateMatchTitle(
-        { id: resolvedId, outcome, badges, stats, events: withHighlights, firstPrompt },
-        { streamerMode: false },
-      );
+      (metaTitle && truncate(metaTitle, 64)) || generateMatchTitle(titleInput, { streamerMode: false });
+    const conversationTitle = extractConversationTitle(metaTitle, firstPrompt, titleInput);
+    const { primaryModel, modelsUsed } = modelTracker.resolve('Unknown model');
 
     return {
       id: resolvedId,
       title: resolvedTitle,
+      conversationTitle,
       agent: isAntigravity ? 'Antigravity' : this.displayName,
-      model,
+      model: primaryModel,
+      modelsUsed,
       mascotId: 'antigravity',
       agentLabel: isAntigravity ? 'ANTIGRAVITY' : 'GEMINI CLI',
-      cleanModelName: formatCleanModelName(model),
+      cleanModelName: formatCleanModelName(primaryModel),
       projectName: resolvedProject,
       source: options.source ?? 'local',
       startedAt: new Date(startTimestampMs).toISOString(),
@@ -1170,7 +1209,8 @@ export class GeminiParser implements AgentParser {
       highlights,
       stats,
       files: Array.from(new Set(Array.from(seenFiles).map((f) => stripAbsolutePrefix(f) || f))),
-      firstPrompt,
+      firstPrompt: firstPrompt && truncate(firstPrompt, 220),
+      totalPrompts: promptCount,
       events: withHighlights.map((ev) => ({
         ...ev,
         filePath: ev.filePath ? stripAbsolutePrefix(ev.filePath) || ev.filePath : undefined,

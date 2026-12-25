@@ -1,8 +1,9 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { lazy, Suspense, useCallback, useEffect, useRef, useState } from 'react';
 import {
   Download,
   Lock,
   Radio,
+  Settings,
   Shield,
   ShieldOff,
   Trophy,
@@ -13,15 +14,12 @@ import {
   fetchMatchList,
   fetchMatchReplay,
   isStaticDemoBuild,
+  pollMatchList,
+  type MatchListPayload,
   uploadAgentLog,
 } from './api/client.js';
-import { Battle1v1SelectorModal } from './components/Battle1v1SelectorModal.js';
-import { Battle1v1View } from './components/Battle1v1View.js';
-import { CareerStatsView } from './components/CareerStatsView.js';
-import { LogFoldersModal } from './components/LogFoldersModal.js';
+import { sfxEngine } from './audio/sfx.js';
 import { MatchHistory } from './components/MatchHistory.js';
-import { ReplayPlayer } from './components/ReplayPlayer.js';
-import { ShareCardModal } from './components/ShareCardModal.js';
 import { usePwaInstall } from './hooks/usePwaInstall.js';
 import {
   loadCustomTitles,
@@ -31,7 +29,35 @@ import {
   toggleFavoriteId,
 } from './utils/userPrefs.js';
 
+import { loadSettings, saveSettings, type AppSettings } from './utils/settings.js';
+import { matchesPrivacyMode } from './utils/displayHelpers.js';
+import { collectLiveAlerts } from './utils/liveAlerts.js';
+
+const Battle1v1SelectorModal = lazy(() =>
+  import('./components/Battle1v1SelectorModal.js').then((module) => ({ default: module.Battle1v1SelectorModal })),
+);
+const Battle1v1View = lazy(() =>
+  import('./components/Battle1v1View.js').then((module) => ({ default: module.Battle1v1View })),
+);
+const CareerStatsView = lazy(() =>
+  import('./components/CareerStatsView.js').then((module) => ({ default: module.CareerStatsView })),
+);
+const LogFoldersModal = lazy(() =>
+  import('./components/LogFoldersModal.js').then((module) => ({ default: module.LogFoldersModal })),
+);
+const ReplayPlayer = lazy(() =>
+  import('./components/ReplayPlayer.js').then((module) => ({ default: module.ReplayPlayer })),
+);
+const ShareCardModal = lazy(() =>
+  import('./components/ShareCardModal.js').then((module) => ({ default: module.ShareCardModal })),
+);
+const SettingsPanel = lazy(() =>
+  import('./components/SettingsPanel.js').then((module) => ({ default: module.SettingsPanel })),
+);
+
 const NO_CUSTOM_TITLES: Record<string, string> = {};
+const EMPTY_MATCHES: MatchSummary[] = [];
+const LIVE_POLL_MS = 2_000;
 
 type HomeTab = 'matches' | 'career';
 
@@ -56,6 +82,9 @@ export function App() {
   } | null>(null);
   const [showBattleSelector, setShowBattleSelector] = useState<boolean>(false);
   const [showLogFolders, setShowLogFolders] = useState<boolean>(false);
+  const [showSettings, setShowSettings] = useState(false);
+  const [settings, setSettings] = useState(loadSettings);
+  const settingsRef = useRef(settings);
   const [shareCardTarget, setShareCardTarget] = useState<ShareCardTarget | null>(null);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
   const [customTitles, setCustomTitles] = useState<Record<string, string>>(() =>
@@ -69,7 +98,10 @@ export function App() {
   const streamerRef = useRef(true);
   const listRequest = useRef(0);
   const uploadRequest = useRef(0);
-  const matches = matchList?.streamer === streamerMode ? matchList.matches : [];
+  const listRevision = useRef<{ streamer: boolean; revision?: string } | undefined>(undefined);
+  const lastLiveMatches = useRef<MatchSummary[] | undefined>(undefined);
+  const matches = matchList?.streamer === streamerMode ? matchList.matches : EMPTY_MATCHES;
+  const selectedRevision = matches.find((match) => match.id === selectedMatchId)?.liveRevision;
   const visibleTitles = streamerMode ? NO_CUSTOM_TITLES : customTitles;
 
   useEffect(() => {
@@ -83,8 +115,58 @@ export function App() {
     return () => { disposed = true; };
   }, []);
 
+  useEffect(() => {
+    sfxEngine.setVolume(settings.sfxVolume);
+  }, [settings.sfxVolume]);
+
+  useEffect(() => {
+    const enabled = settings.liveSound && serverAvailable && !isStaticDemoBuild();
+    sfxEngine.setLiveAlertsEnabled(enabled);
+    if (!enabled) return;
+    const unlock = () => sfxEngine.unlock();
+    window.addEventListener('pointerdown', unlock, { passive: true });
+    window.addEventListener('keydown', unlock);
+    return () => {
+      window.removeEventListener('pointerdown', unlock);
+      window.removeEventListener('keydown', unlock);
+    };
+  }, [serverAvailable, settings.liveSound]);
+
+  const updateSettings = useCallback((next: AppSettings) => {
+    const saved = saveSettings(next);
+    settingsRef.current = saved;
+    setSettings(saved);
+  }, []);
+
+  const applyMatchList = useCallback((payload: MatchListPayload, streamer: boolean) => {
+    if (streamer !== streamerRef.current ||
+        payload.matches.some((match) => !matchesPrivacyMode(match, streamer))) return;
+    const previousLive = lastLiveMatches.current;
+    lastLiveMatches.current = payload.serverAvailable === false ? undefined : payload.matches;
+    listRevision.current = { streamer, revision: payload.liveRevision };
+    lastLoadAtRef.current = Date.now();
+    setMode(payload.mode);
+    setServerAvailable(payload.serverAvailable ?? true);
+    setMatchList({ matches: payload.matches, streamer });
+
+    const preferences = settingsRef.current;
+    if (!previousLive || (!preferences.liveSound && !preferences.liveDesktop)) return;
+    const alerts = collectLiveAlerts(previousLive, payload.matches);
+    if (preferences.liveSound && alerts.length) sfxEngine.playLiveAlert();
+    if (preferences.liveDesktop && typeof Notification !== 'undefined' && Notification.permission === 'granted') {
+      for (const alert of alerts) {
+        try {
+          new Notification(alert.title, { body: alert.body, tag: alert.matchId + ':' + alert.kind });
+        } catch {
+          // Some browsers expose Notification but only support it through a service worker.
+        }
+      }
+    }
+  }, []);
+
   const toggleStreamerMode = () => {
     streamerRef.current = !streamerRef.current;
+    uploadRequest.current += 1;
     setStreamerMode(streamerRef.current);
     setLoadingList(true);
     setErrorMessage(null);
@@ -110,17 +192,14 @@ export function App() {
       try {
         const payload = await fetchMatchList(streamer, { rescan: options?.rescan });
         if (!isCurrent()) return;
-        lastLoadAtRef.current = Date.now();
-        setMode(payload.mode);
-        setServerAvailable(payload.serverAvailable ?? payload.mode === 'local');
-        setMatchList({ matches: payload.matches, streamer });
+        applyMatchList(payload, streamer);
       } catch {
         if (isCurrent()) setErrorMessage('Failed to load matches.');
       } finally {
         if (isCurrent()) setLoadingList(false);
       }
     },
-    [],
+    [applyMatchList],
   );
 
   // Reload match list on mount and whenever Streamer Mode toggles
@@ -128,18 +207,51 @@ export function App() {
     void loadList(streamerMode);
   }, [streamerMode, loadList]);
 
+  useEffect(() => {
+    if (isStaticDemoBuild() || !serverAvailable || loadingList) return;
+    const controller = new AbortController();
+    let timer: number;
+    const schedule = () => {
+      timer = window.setTimeout(poll, LIVE_POLL_MS);
+    };
+    const poll = async () => {
+      const request = listRequest.current;
+      const known = listRevision.current;
+      try {
+        const payload = await pollMatchList(
+          streamerMode,
+          known?.streamer === streamerMode ? known.revision : undefined,
+          controller.signal,
+        );
+        if (payload && !controller.signal.aborted &&
+            request === listRequest.current && streamerRef.current === streamerMode) {
+          applyMatchList(payload, streamerMode);
+        }
+      } catch {
+        // The local connection can be interrupted while the CLI is restarting.
+      } finally {
+        if (!controller.signal.aborted) schedule();
+      }
+    };
+    schedule();
+    return () => {
+      controller.abort();
+      window.clearTimeout(timer);
+    };
+  }, [applyMatchList, loadingList, serverAvailable, streamerMode]);
+
   // Quietly refresh local matches when window regains focus (throttled to >= 4s)
   useEffect(() => {
     const onFocus = () => {
-      if (selectedMatchId || battlePair) return;
+      if (isStaticDemoBuild() || serverAvailable || selectedMatchId || battlePair) return;
       if (Date.now() - lastLoadAtRef.current < 4000) return;
       void loadList(streamerMode, { silent: true });
     };
     window.addEventListener('focus', onFocus);
     return () => window.removeEventListener('focus', onFocus);
-  }, [streamerMode, loadList, selectedMatchId, battlePair]);
+  }, [streamerMode, loadList, selectedMatchId, battlePair, serverAvailable]);
 
-  // Reload currently open solo replay whenever match ID or Streamer Mode toggles
+  // Keep an open replay current as the local log advances.
   useEffect(() => {
     if (!selectedMatchId) {
       setActiveReplay(null);
@@ -150,8 +262,10 @@ export function App() {
     void (async () => {
       try {
         const replay = await fetchMatchReplay(selectedMatchId, streamerMode, controller.signal);
-        if (current()) {
-          setActiveReplay(replay);
+        if (current() && matchesPrivacyMode(replay, streamerMode)) {
+          setActiveReplay((previous) => previous?.id === replay.id &&
+            previous.liveRevision === replay.liveRevision && previous.sanitized === replay.sanitized
+            ? previous : replay);
           setErrorMessage(null);
         }
       } catch (err) {
@@ -164,7 +278,7 @@ export function App() {
     return () => {
       controller.abort();
     };
-  }, [selectedMatchId, streamerMode]);
+  }, [selectedMatchId, selectedRevision, streamerMode]);
 
   // Reload BOTH 1v1 battle replays whenever battlePair OR Streamer Mode toggles
   useEffect(() => {
@@ -180,7 +294,7 @@ export function App() {
           fetchMatchReplay(battlePair.p1Id, streamerMode, controller.signal),
           fetchMatchReplay(battlePair.p2Id, streamerMode, controller.signal),
         ]);
-        if (current()) {
+        if (current() && matchesPrivacyMode(p1, streamerMode) && matchesPrivacyMode(p2, streamerMode)) {
           setBattleReplays({ p1, p2 });
           setErrorMessage(null);
         }
@@ -202,13 +316,14 @@ export function App() {
       const request = ++uploadRequest.current;
       if (file.size > 25 * 1024 * 1024) throw new Error('Uploaded logs must be 25 MB or smaller.');
       const text = await file.text();
+      if (request !== uploadRequest.current) return;
       if (!text.trim()) {
         throw new Error('Selected log file is empty.');
       }
       const streamer = streamerRef.current;
       const replay = await uploadAgentLog(text, file.name, streamer);
       await loadList(streamerRef.current);
-      if (request !== uploadRequest.current) return;
+      if (request !== uploadRequest.current || !matchesPrivacyMode(replay, streamerRef.current)) return;
       setBattlePair(null);
       setActiveReplay(replay);
       setSelectedMatchId(replay.id);
@@ -228,7 +343,7 @@ export function App() {
     setSelectedMatchId(id);
   }, []);
 
-  const canDisplay = (replay: MatchReplay) => Boolean(replay.sanitized) === streamerMode;
+  const canDisplay = (replay: MatchReplay) => matchesPrivacyMode(replay, streamerMode);
   const isPlayerOpen = Boolean(activeReplay && selectedMatchId === activeReplay.id && canDisplay(activeReplay));
   const isBattleOpen = Boolean(battlePair && battleReplays &&
     battlePair.p1Id === battleReplays.p1.id && battlePair.p2Id === battleReplays.p2.id &&
@@ -264,7 +379,7 @@ export function App() {
                 <div className="font-display flex items-center gap-2 text-lg leading-none font-bold tracking-widest text-[#F8FAFC] uppercase">
                   CLUTCHCAST
                   <span className="border border-[#222B3C] bg-[#0B0E14] px-1.5 py-0.5 text-[10px] text-[#00F0FF]">
-                    v1.0.1
+                    v1.1.0
                   </span>
                 </div>
                 <div className="font-mono-tech text-[10px] tracking-wider text-[#8B9BB4] uppercase">
@@ -303,7 +418,7 @@ export function App() {
           </div>
 
           {/* Right Controls: Discrete PRIVATE pill + Install App + Quick Upload + STREAMER MODE */}
-          <div className="flex flex-wrap items-center gap-2.5">
+          <div className="flex flex-wrap items-center gap-2.5 max-sm:gap-1 max-sm:[&>button]:px-1.5 max-sm:[&>button]:text-[10px]">
             {streamerMode && (
               <span
                 title="Private mode active — paths, secrets, and raw code are masked"
@@ -352,6 +467,15 @@ export function App() {
 
             <button
               type="button"
+              onClick={() => setShowSettings(true)}
+              className="chamfer-sm font-display inline-flex items-center gap-1.5 border border-[#222B3C] bg-[#0B0E14] px-3 py-1.5 text-xs font-bold tracking-wider text-[#8B9BB4] uppercase hover:border-[#00F0FF]/60 hover:text-[#F8FAFC]"
+            >
+              <Settings className="h-3.5 w-3.5" />
+              SETTINGS
+            </button>
+
+            <button
+              type="button"
               role="switch"
               aria-checked={streamerMode}
               onClick={toggleStreamerMode}
@@ -387,6 +511,7 @@ export function App() {
         </div>
       )}
 
+      <Suspense fallback={<p role="status" className="m-4 text-sm text-[#CBD5E1]">Loading view…</p>}>
       {isBattleOpen && battleReplays ? (
         <Battle1v1View
           p1Replay={battleReplays.p1}
@@ -399,7 +524,10 @@ export function App() {
         />
       ) : isPlayerOpen && activeReplay ? (
         <ReplayPlayer
+          key={activeReplay.id}
           replay={activeReplay}
+          defaultSpeed={settings.defaultSpeed}
+          defaultMode={settings.defaultReplayMode}
           streamerMode={streamerMode}
           customTitle={visibleTitles[activeReplay.id]}
           onRenameMatch={(title) => handleRenameMatch(activeReplay.id, title)}
@@ -424,6 +552,8 @@ export function App() {
           streamerMode={streamerMode}
           customTitles={visibleTitles}
           favorites={favorites}
+          hideTinyChatsDefault={settings.hideTinyChats}
+          minimumTurns={settings.minimumTurns}
           onSelectMatch={handleSelectMatchFromList}
           onRenameMatch={handleRenameMatch}
           onToggleFavorite={handleToggleFavorite}
@@ -439,11 +569,15 @@ export function App() {
           }
         />
       )}
+      </Suspense>
 
+      {/* Loading a dialog must not hide the player and restart its layout effects. */}
+      <Suspense fallback={null}>
       {showBattleSelector && (
         <Battle1v1SelectorModal
           matches={matches}
           customTitles={visibleTitles}
+          streamerMode={streamerMode}
           onStartBattle={handleStartBattle}
           onClose={() => setShowBattleSelector(false)}
         />
@@ -475,6 +609,10 @@ export function App() {
             onClose={() => setShareCardTarget(null)}
           />
         ))}
+      {showSettings && (
+        <SettingsPanel settings={settings} liveAvailable={serverAvailable} onChange={updateSettings} onClose={() => setShowSettings(false)} />
+      )}
+      </Suspense>
     </div>
   );
 }

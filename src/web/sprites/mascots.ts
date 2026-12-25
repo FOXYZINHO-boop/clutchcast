@@ -17,9 +17,11 @@ export const MASCOT_PALETTES: Record<AgentMascotId, MascotPalette> = {
     id: 'claude',
     name: 'Claude',
     primary: '#D97757',
-    highlight: '#E89274',
-    shadow: '#9E4A32',
-    outline: '#3B180E',
+    highlight: '#EC9A7E',
+    rimHighlight: '#FDC4AE',
+    shadow: '#A34B31',
+    deepShadow: '#732F1C',
+    outline: '#1E0B06',
     accent: '#F5C29B',
     accentBright: '#FFF1E6',
     eye: '#18100E',
@@ -32,8 +34,10 @@ export const MASCOT_PALETTES: Record<AgentMascotId, MascotPalette> = {
     name: 'Antigravity',
     primary: '#60A5FA',
     highlight: '#A78BFA',
+    rimHighlight: '#E0E7FF',
     shadow: '#3B4CC0',
-    outline: '#171C42',
+    deepShadow: '#262E88',
+    outline: '#0C1029',
     accent: '#C4B5FD',
     accentBright: '#F8FAFC',
     eye: '#0F172A',
@@ -46,8 +50,10 @@ export const MASCOT_PALETTES: Record<AgentMascotId, MascotPalette> = {
     name: 'Codex',
     primary: '#334155',
     highlight: '#64748B',
+    rimHighlight: '#CBD5E1',
     shadow: '#1E293B',
-    outline: '#0B1120',
+    deepShadow: '#0F172A',
+    outline: '#060A14',
     accent: '#38BDF8',
     accentBright: '#E2E8F0',
     eye: '#38BDF8',
@@ -60,8 +66,10 @@ export const MASCOT_PALETTES: Record<AgentMascotId, MascotPalette> = {
     name: 'DeepSeek',
     primary: '#2563EB',
     highlight: '#60A5FA',
+    rimHighlight: '#BFDBFE',
     shadow: '#1E3A8A',
-    outline: '#0B1739',
+    deepShadow: '#172554',
+    outline: '#070F26',
     accent: '#EFF6FF',
     accentBright: '#FFFFFF',
     eye: '#0B1120',
@@ -74,8 +82,10 @@ export const MASCOT_PALETTES: Record<AgentMascotId, MascotPalette> = {
     name: 'Muse',
     primary: '#C084FC',
     highlight: '#F472B6',
+    rimHighlight: '#FBCFE8',
     shadow: '#7E22CE',
-    outline: '#2E1065',
+    deepShadow: '#581C87',
+    outline: '#1B073D',
     accent: '#FBBF24',
     accentBright: '#FEF3C7',
     eye: '#1E1035',
@@ -88,8 +98,10 @@ export const MASCOT_PALETTES: Record<AgentMascotId, MascotPalette> = {
     name: 'Cursor',
     primary: '#94A3B8',
     highlight: '#CBD5E1',
+    rimHighlight: '#F1F5F9',
     shadow: '#475569',
-    outline: '#0F172A',
+    deepShadow: '#334155',
+    outline: '#070C18',
     accent: '#34D399',
     accentBright: '#ECFDF5',
     eye: '#34D399',
@@ -102,8 +114,10 @@ export const MASCOT_PALETTES: Record<AgentMascotId, MascotPalette> = {
     name: 'Agent',
     primary: '#94A3B8',
     highlight: '#CBD5E1',
+    rimHighlight: '#F1F5F9',
     shadow: '#475569',
-    outline: '#0F172A',
+    deepShadow: '#334155',
+    outline: '#070C18',
     accent: '#34D399',
     accentBright: '#ECFDF5',
     eye: '#34D399',
@@ -1494,15 +1508,52 @@ export function drawMascotSprite(
     ctx.translate(-Math.round(cx), 0);
   }
 
-  // Draw pixel body matrix
+  // Crisp 1px dark outer silhouette halo separating sprite cleanly from dark arena backgrounds
+  if (!options.isSubagent && px >= 2) {
+    ctx.fillStyle = '#04070E';
+    const haloPad = Math.max(1, Math.round(px * 0.25));
+    for (let row = 0; row < grid.length; row += 1) {
+      const line = grid[row];
+      if (!line) continue;
+      for (let col = 0; col < line.length; col += 1) {
+        const token = line[col];
+        if (!token || token === '.') continue;
+        const rx = Math.round(originX + col * pxW);
+        const ry = Math.round(originY + row * pxH);
+        const rw = Math.ceil(pxW);
+        const rh = Math.ceil(pxH);
+        ctx.fillRect(rx - haloPad, ry, rw + haloPad * 2, rh);
+        ctx.fillRect(rx, ry - haloPad, rw, rh + haloPad * 2);
+      }
+    }
+  }
+
+  // Draw pixel body matrix with 3-tone directional rim-highlight & deep-shadow shading
   for (let row = 0; row < grid.length; row += 1) {
     const line = grid[row];
     if (!line) continue;
+    const prevLine = row > 0 ? grid[row - 1] : undefined;
+    const nextLine = row + 1 < grid.length ? grid[row + 1] : undefined;
     for (let col = 0; col < line.length; col += 1) {
       const token = line[col];
       if (!token || token === '.') continue;
-      const color = colorForToken(token, palette, options.isSubagent);
+      let color = colorForToken(token, palette, options.isSubagent);
       if (!color) continue;
+
+      if (!options.isSubagent) {
+        const above = prevLine?.[col];
+        const below = nextLine?.[col];
+        const right = line[col + 1];
+        // Rim/edge top highlight along upper contour of 'H' pixels
+        if (token === 'H' && (above === 'O' || above === '.' || above === undefined) && col % 2 === 1) {
+          color = palette.rimHighlight;
+        }
+        // Subtle 3rd-tone deep shadow along lower-right contour of 'S' pixels
+        else if (token === 'S' && (below === 'O' || right === 'O')) {
+          color = palette.deepShadow;
+        }
+      }
+
       ctx.fillStyle = color;
       ctx.fillRect(
         Math.round(originX + col * pxW),
@@ -1689,3 +1740,41 @@ export function drawMascotMiniIcon(
 
   ctx.restore();
 }
+
+/**
+ * Draw a crisp pixel-stepped oval ground contact shadow that scales cleanly
+ * with jump altitude and floating species elevation.
+ */
+export function drawMascotGroundShadow(
+  ctx: CanvasRenderingContext2D,
+  cx: number,
+  groundY: number,
+  pixelScale: number,
+  hopOffsetPx = 0,
+  floats = false,
+): void {
+  const px = Math.max(1, Math.round(pixelScale));
+  const altitudeRatio = Math.max(0, Math.min(1, hopOffsetPx / (26 * px)));
+  const baseFactor = floats ? 0.86 : 1;
+  const scale = Math.max(0.42, baseFactor * (1 - altitudeRatio * 0.52));
+  const rx = Math.max(px * 3, Math.round(7 * px * scale));
+  const ry = Math.max(2, Math.round(1.4 * px * scale));
+  const icx = Math.round(cx);
+  const igy = Math.round(groundY);
+
+  ctx.save();
+  ctx.imageSmoothingEnabled = false;
+  // Outer soft pixel-oval step
+  ctx.fillStyle = `rgba(3, 7, 16, ${(0.38 * scale).toFixed(2)})`;
+  ctx.fillRect(icx - rx, igy - Math.round(ry * 0.5), rx * 2, ry);
+  ctx.fillRect(icx - Math.round(rx * 0.78), igy - ry, Math.round(rx * 1.56), ry * 2);
+
+  // Inner dense contact core
+  ctx.fillStyle = `rgba(2, 5, 12, ${(0.72 * scale).toFixed(2)})`;
+  ctx.fillRect(icx - Math.round(rx * 0.62), igy - Math.round(ry * 0.6), Math.round(rx * 1.24), Math.max(2, Math.round(ry * 1.2)));
+  ctx.restore();
+}
+
+/** Convenience aliases preserved for broad component compatibility */
+export const drawMascot = drawMascotSprite;
+export const drawMiniPortrait = drawMascotPortrait;

@@ -206,3 +206,52 @@ export function estimateReasoningEffort(
   }
   return 'low';
 }
+
+/**
+ * Tracks exact model identifiers seen across turns in a session,
+ * resolving primary model (most frequent, tie-broken by last active)
+ * and deduplicated `modelsUsed` (primary model first).
+ */
+export class SessionModelTracker {
+  private readonly counts = new Map<string, number>();
+  private readonly order: string[] = [];
+  private readonly lastSeen = new Map<string, number>();
+  private sequence = 0;
+  private active?: string;
+
+  public record(rawModel: string | undefined): string | undefined {
+    const trimmed = rawModel?.trim();
+    if (!trimmed) return this.active;
+    this.active = trimmed;
+    this.lastSeen.set(trimmed, ++this.sequence);
+    if (!this.counts.has(trimmed)) {
+      this.order.push(trimmed);
+    }
+    this.counts.set(trimmed, (this.counts.get(trimmed) ?? 0) + 1);
+    return trimmed;
+  }
+
+  public current(): string | undefined {
+    return this.active;
+  }
+
+  public resolve(fallback = 'Unknown model'): { primaryModel: string; modelsUsed: string[] } {
+    if (this.order.length === 0) {
+      return { primaryModel: fallback, modelsUsed: [] };
+    }
+    let primary = this.active ?? this.order[0]!;
+    let bestCount = -1;
+    for (const m of this.order) {
+      const c = this.counts.get(m) ?? 0;
+      if (c > bestCount || (c === bestCount && this.lastSeen.get(m)! > this.lastSeen.get(primary)!)) {
+        bestCount = c;
+        primary = m;
+      }
+    }
+    const others = this.order.filter((m) => m !== primary);
+    return {
+      primaryModel: primary,
+      modelsUsed: [primary, ...others],
+    };
+  }
+}

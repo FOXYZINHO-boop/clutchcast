@@ -41,6 +41,27 @@ body,
   image-rendering: crisp-edges;
 }
 
+/* Fit both fighters above their canvases when the battle lanes stack. */
+@media (width < 64rem) {
+  .battle-lane .fighter-card {
+    padding-block: 4px;
+  }
+
+  .battle-lane .fighter-meters {
+    grid-template-columns: minmax(0, 1fr) 100px;
+    gap: 3px 10px;
+  }
+
+  .battle-lane .fighter-meters > :first-child {
+    grid-column: 1;
+    grid-row: span 2;
+  }
+
+  .battle-lane .fighter-meters > :not(:first-child) {
+    grid-column: 2;
+  }
+}
+
 /* 45-degree chamfered tactical HUD panels */
 .chamfer-panel {
   position: relative;

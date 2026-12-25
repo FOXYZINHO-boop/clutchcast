@@ -1,6 +1,6 @@
 {
   "name": "clutchcast",
-  "version": "1.0.1",
+  "version": "1.1.0",
   "description": "Turn AI coding agent logs (Claude Code, Codex, Antigravity/Gemini, Cursor) into 60 FPS pixel-art esports replays — 100% local, zero cloud.",
   "type": "module",
   "license": "MIT",

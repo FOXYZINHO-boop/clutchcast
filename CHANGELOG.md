@@ -2,6 +2,27 @@
 
 All notable changes to **ClutchCast** are documented in this file.
 
+## [1.1.0] - 2026-12-25
+
+### Live Spectator & Compact Mode
+- Added live auto-watching for active local sessions (`LIVE` badge, `FOLLOW LIVE` mode) with configurable audio and desktop alerts.
+- Added `COMPACT` mini-arena mode with native Document Picture-in-Picture support so you can watch your agent live while working.
+
+### Polished Pixel Art & Expanded Sprite Pool
+- Upgraded all 6 procedural Canvas 2D mascots (`claude`, `antigravity`, `codex`, `deepseek`, `muse`, `cursor`) with 3-tone directional shading, crisp 1px dark outlines, dynamic oval ground contact shadows, idle breathing, and squash & stretch.
+- Expanded tool/action animations across Solo Replay, `1V1 BATTLE`, and 16:9 / 9:16 video exports with 7 dedicated categories: `read_search` (magnifying glass + radar sweep), `edit_create` (wrench/code hammer + sparks), `terminal_build` (retro scrolling mini-terminal), `test_validation` (shield/flask pass pulse & error static), `web_mcp` (satellite dish + data packets), `reasoning` (effort-scaled gears & aura), and `follow_up_prompt` (descending command packet + `FOLLOW-UP #N` banner + synthetic alert SFX).
+
+### Exact Model IDs & Prompt Autonomy Tracking
+- Extracted exact model identifiers (`model`, `modelsUsed`, per-turn `event.model`, fallback `Unknown model`) across Claude Code, Codex CLI, Antigravity/Gemini CLI, Cursor, and built-in demos, displaying live model switches and `+N models` badges across Match History, ReplayPlayer, FighterCard, Post-Match Stats, 1v1 Battle, Share Cards, and video exports.
+- Added human prompt counting (ignoring tool results and system wrappers), sequential `USER_PROMPT` events, live `PROMPT X/Y` HUD counter, clickable `P1`/`P2`/`P3` timeline markers with privacy-safe hover previews, `FOLLOW-UP #N` arena banners, and the `1-SHOT` victory badge for single-prompt wins.
+
+### Real Conversation Titles (Privacy-Safe)
+- Added 3-tier `conversationTitle` extraction (log metadata title, cleaned first human prompt, or event-based fallback) displayed when `STREAMER MODE: OFF` and strictly stripped from the UI, API responses, Share Cards, and video exports when `STREAMER MODE: ON`.
+
+### Quality of Life, Performance & Hardening
+- Added Project and Date range filters in Match History, `ACTION LOG` search, `E`/`C`/`U`/`P` quick jumps, interactive timeline hover preview, `Trim In/Out` (`[`/`]`) clip export with accurate trimmed audio, and persistent `SETTINGS`.
+- Added Vite code splitting (~159 kB main bundle, all chunks well under 500 kB) and completed independent privacy, parser, responsive layout, and export hardening (175/175 tests passing, 0 `npm audit` vulnerabilities).
+
 ## [1.0.1] - 2026-12-24
 
 ### Security

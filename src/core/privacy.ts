@@ -38,10 +38,45 @@ const GENERIC_DIRS = new Set([
 ]);
 
 const SAFE_FILE_EXTENSION = /^(?:\.(?:test|spec|d))?\.(?:[cm]?[jt]sx?|jsonl?|css|scss|html|mdx?|py|rb|go|rs|java|kt|swift|cs|cpp|c|h|hpp|sql|sh|ps1|ya?ml|toml|txt|svg|png|env|xml)$/i;
-const PUBLIC_MODEL = /^(?:(?:models|anthropic|openai|google|deepseek|cursor)\/)?(?:claude(?:[-.](?:sonnet|opus|haiku|\d{1,8}))*|gemini(?:[-.](?:flash|lite|pro|ultra|\d{1,8}))*|gpt-\d+(?:\.\d+)?o?(?:-(?:mini|nano|codex|\d{4}-\d{2}-\d{2}))*|o[134](?:-mini)?|(?:codex|cursor|deepseek|antigravity|muse)(?:[-.](?:mini|r1|v3|reasoner|coder|\d{1,8}))*)(?:-(?:latest|preview|high|medium|low|\d{2}-\d{2}))*$/i;
+const CLAUDE_FAMILY = '(?:sonnet|opus|haiku|instant)';
+const MODEL_VERSION = '\\d{1,2}(?:[-.]\\d{1,2})?';
+const RELEASE_MONTH = '(?:0[1-9]|1[0-2])';
+const RELEASE_DAY = '(?:0[1-9]|[12]\\d|3[01])';
+const MODEL_RELEASE = '(?:(?:20\\d{2}-?)?' + RELEASE_MONTH + '-?' + RELEASE_DAY +
+  '|' + RELEASE_MONTH + '-20\\d{2}|00[1-9])';
+const MODEL_TAG = '(?:latest|preview)';
+
+export const PUBLIC_MODEL = new RegExp(
+  '^(?:(?:models|anthropic|openai|google|deepseek|cursor|xai)/)?(?:' +
+    'claude(?:-' + CLAUDE_FAMILY + '(?:-' + MODEL_VERSION + ')?|-' + MODEL_VERSION + '(?:-' + CLAUDE_FAMILY + ')?)?' +
+    '|gemini(?:-' + MODEL_VERSION + ')?(?:-(?:flash(?:-lite|-thinking)?|lite|pro|ultra|exp|neon|hydrogen|carbon|tiered))?' +
+    '|gpt-\\d{1,2}(?:\\.\\d{1,2})?o?(?:-(?:mini|nano|pro|turbo|codex(?:-mini|-max)?|chat))?' +
+    '|o[134](?:-(?:mini|pro))?' +
+    '|(?:codex|cursor|composer|deepseek|antigravity|muse)(?:-(?:mini|small|fast|slow|agent|chat|r1|v?\\d{1,2}(?:\\.\\d{1,2})?|reasoner|coder|pro|flash))?' +
+    ')(?:-' + MODEL_TAG + '(?:-' + MODEL_RELEASE + ')?|-' + MODEL_RELEASE + '(?:-' +
+    MODEL_TAG + ')?)?(?:-(?:high|medium|low))?$',
+  'i',
+);
+
+export function isPublicModelId(model: string): boolean {
+  return PUBLIC_MODEL.test(model.trim());
+}
 
 export function privateModelName(model: string): string {
-  return PUBLIC_MODEL.test(model) ? formatCleanModelName(model) : 'AI MODEL';
+  return isPublicModelId(model) ? formatCleanModelName(model) : 'AI MODEL';
+}
+
+export const TEST_VALIDATION_RE =
+  /\b(test|vitest|jest|pytest|mocha|ava|rspec|unittest|lint|eslint|prettier|typecheck|tsc|mypy|pyright|check|verify)\b/i;
+
+export function getSafeCommandLabel(event: Pick<AgentEvent, 'toolName' | 'command' | 'summary'>) {
+  if (TEST_VALIDATION_RE.test([event.toolName, event.command, event.summary].join(' '))) {
+    return 'Test command';
+  }
+  if (/^(?:Search command|rg|grep|find|fd|ls|cat|head|tail)\b/i.test(event.command?.trim() ?? '')) {
+    return 'Search command';
+  }
+  return 'Terminal command';
 }
 
 const SAFE_SUBAGENT_ROLES = new Set(['SEARCH', 'EXPLORE', 'TEST', 'CODE', 'HELPER']);
@@ -369,6 +404,8 @@ function buildSafeDecisionSummary(event: AgentEvent): string {
     case 'TEST_FAIL':
     case 'ERROR':
       return 'Encountered an error and investigated recovery';
+    case 'USER_PROMPT':
+      return 'User prompt received (hidden in Streamer Mode)';
     default:
       return 'Executed agent step (details hidden in Streamer Mode)';
   }
@@ -377,6 +414,19 @@ function buildSafeDecisionSummary(event: AgentEvent): string {
 export function sanitizeText(input: string): string {
   const shield = new PrivacyShield();
   return shield.redactText(input);
+}
+
+// Keep project aliases stable for one running server or demo and out of match identifiers.
+const projectAliases = new Map<string, string>();
+
+function privateProjectName(name: string): string {
+  const key = name.trim().replace(/\s+/g, ' ').toLowerCase();
+  if (!key) return 'Private workspace';
+  const existing = projectAliases.get(key);
+  if (existing) return existing;
+  const label = 'PROJECT-' + (projectAliases.size + 1).toString(36).toUpperCase().padStart(2, '0');
+  projectAliases.set(key, label);
+  return label;
 }
 
 export function privateMatchTitle(match: Pick<MatchReplay, 'id' | 'outcome' | 'badges' | 'stats'>): string {
@@ -398,7 +448,6 @@ export function sanitizeMatchReplay(replay: MatchReplay): MatchReplay {
     const filePath = event.filePath ? shield.aliasPath(event.filePath) : undefined;
     const subagentRole = shield.sanitizeSubagentRole(event.subagentRole);
     const decision = buildSafeDecisionSummary(event);
-    const testCommand = event.type === 'COMMAND_RUN' && formatActionLogLabel(event) === 'Running tests';
     const diff = event.diff
       ? {
           added: event.diff.added,
@@ -407,24 +456,56 @@ export function sanitizeMatchReplay(replay: MatchReplay): MatchReplay {
         }
       : undefined;
 
+    const safeEventModel =
+      event.model === undefined
+        ? undefined
+        : isDemo
+          ? event.model
+          : isPublicModelId(event.model)
+            ? event.model.trim()
+            : 'Unknown model';
+
+    if (event.type === 'USER_PROMPT') {
+      const promptIdx = event.promptIndex ?? (event.isFollowUp ? 2 : 1);
+      return {
+        ...event,
+        filePath,
+        subagentRole: undefined,
+        diff: undefined,
+        command: undefined,
+        toolName: undefined,
+        model: safeEventModel,
+        promptIndex: promptIdx,
+        isFollowUp: promptIdx >= 2,
+        summary: promptIdx <= 1 ? 'Prompt #1' : `Follow-up #${promptIdx}`,
+        detail: undefined,
+        decision: event.decision === undefined ? undefined : decision,
+        rawError: undefined,
+        metadata: undefined,
+      };
+    }
+
     return {
       ...event,
       filePath,
       subagentRole,
       diff,
+      model: safeEventModel,
       summary: isDemo
         ? shield.redactText(event.summary)
         : event.type === 'SESSION_END'
           ? 'Match finished'
           : event.type === 'THINKING'
             ? 'Evaluated next move'
-            : formatActionLogLabel({ ...event, subagentRole }),
+            : event.type === 'TEST_FAIL'
+              ? 'Code broke (tests failed)'
+              : formatActionLogLabel({ ...event, subagentRole }),
       detail: event.detail === undefined
         ? undefined
         : isDemo ? shield.redactText(event.detail) : decision,
       command: event.command === undefined
         ? undefined
-        : isDemo ? shield.redactText(event.command) : testCommand ? 'Test command' : 'Terminal command',
+        : isDemo ? shield.redactText(event.command) : getSafeCommandLabel(event),
       toolName: event.toolName === undefined
         ? undefined
         : isDemo
@@ -446,14 +527,27 @@ export function sanitizeMatchReplay(replay: MatchReplay): MatchReplay {
     description: isDemo ? shield.redactText(highlight.description) : highlight.badge,
   }));
 
-  const model = PUBLIC_MODEL.test(replay.model) ? replay.model : 'Unknown model';
+  const trimmedModel = replay.model.trim();
+  const model = isPublicModelId(trimmedModel) ? trimmedModel : 'Unknown model';
+  const rawModelsUsed =
+    replay.modelsUsed && replay.modelsUsed.length > 0 ? replay.modelsUsed : [replay.model];
+  const modelsUsed = isDemo
+    ? replay.modelsUsed
+    : Array.from(
+        new Set(
+          rawModelsUsed.map((m) => (isPublicModelId(m) ? m.trim() : 'Unknown model')),
+        ),
+      );
+
   return {
     ...replay,
     title: isDemo ? shield.redactText(replay.title) : generateMatchTitle(replay, { streamerMode: true }),
-    projectName: isDemo ? replay.projectName : 'Private workspace',
+    projectName: privateProjectName(replay.projectName),
     model: isDemo ? replay.model : model,
+    modelsUsed,
     cleanModelName: isDemo ? replay.cleanModelName : privateModelName(replay.model),
     firstPrompt: undefined,
+    conversationTitle: undefined,
     files: Array.from(new Set(files)),
     events,
     highlights,

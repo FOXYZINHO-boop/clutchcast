@@ -48,6 +48,9 @@ function makeSummary(overrides: Partial<MatchSummary> = {}): MatchSummary {
     },
     eventCount: overrides.eventCount ?? 18,
     sanitized: overrides.sanitized ?? true,
+    modelsUsed: overrides.modelsUsed,
+    totalPrompts: overrides.totalPrompts,
+    conversationTitle: overrides.conversationTitle,
   };
 }
 
@@ -106,6 +109,7 @@ describe('MatchHistory pure filters & faceted counts', () => {
       mascotId: 'antigravity',
       agent: 'antigravity',
       agentLabel: 'ANTIGRAVITY',
+      model: 'gemini-2.5-pro',
       cleanModelName: 'GEMINI PRO',
       outcome: 'VICTORY',
       badges: ['ONE-SHOT'],
@@ -118,6 +122,7 @@ describe('MatchHistory pure filters & faceted counts', () => {
       mascotId: 'codex',
       agent: 'codex',
       agentLabel: 'CODEX',
+      model: 'gpt-5-codex',
       cleanModelName: 'CODEX',
       outcome: 'VICTORY',
       badges: ['TOKEN BURN'],
@@ -130,6 +135,7 @@ describe('MatchHistory pure filters & faceted counts', () => {
       mascotId: 'deepseek',
       agent: 'deepseek',
       agentLabel: 'DEEPSEEK',
+      model: 'deepseek-r1',
       cleanModelName: 'DEEPSEEK R1',
       outcome: 'DEFEAT',
       badges: ['LOOP DETECTED'],
@@ -142,6 +148,7 @@ describe('MatchHistory pure filters & faceted counts', () => {
       mascotId: 'cursor',
       agent: 'cursor',
       agentLabel: 'CURSOR',
+      model: 'claude-opus-4-1',
       cleanModelName: 'CLAUDE OPUS 4',
       outcome: 'VICTORY',
       badges: [],
@@ -274,14 +281,53 @@ describe('MatchHistory pure filters & faceted counts', () => {
     );
     expect(withTiny.map((m) => m.id)).toEqual(['local-claude-1', 'local-claude-tiny']);
 
-    // Available models lists unique clean model names
+    // Available models lists unique exact model IDs
     expect(computeAvailableModels(sampleMatches, true)).toEqual([
-      'CLAUDE OPUS 4',
-      'CLAUDE SONNET 4',
-      'CODEX',
-      'DEEPSEEK R1',
-      'GEMINI PRO',
+      'claude-opus-4-1',
+      'claude-sonnet-4-20250514',
+      'deepseek-r1',
+      'gemini-2.5-pro',
+      'gpt-5-codex',
     ]);
+  });
+
+  it('supports Unknown model fallback and hides conversationTitle from search in Streamer Mode', () => {
+    const matchesWithPrivateTitle = [
+      makeSummary({
+        id: 'priv-1',
+        title: '1V4 CLUTCH RECOVERY',
+        conversationTitle: 'Migrate secret payroll ledger',
+        model: '',
+        cleanModelName: 'AI MODEL',
+      }),
+    ];
+
+    expect(computeAvailableModels(matchesWithPrivateTitle, true)).toEqual(['Unknown model']);
+    expect(
+      filterAndSortMatches(
+        matchesWithPrivateTitle,
+        defaultState({ modelFilter: 'Unknown model' }),
+        emptyCtx,
+      ).map((m) => m.id),
+    ).toEqual(['priv-1']);
+
+    // Hidden in Streamer Mode ON
+    expect(
+      filterAndSortMatches(
+        matchesWithPrivateTitle,
+        defaultState({ searchQuery: 'payroll ledger' }),
+        { customTitles: {}, favorites: new Set(), streamerMode: true },
+      ),
+    ).toHaveLength(0);
+
+    // Searchable when Streamer Mode OFF
+    expect(
+      filterAndSortMatches(
+        matchesWithPrivateTitle,
+        defaultState({ searchQuery: 'payroll ledger' }),
+        { customTitles: {}, favorites: new Set(), streamerMode: false },
+      ).map((m) => m.id),
+    ).toEqual(['priv-1']);
   });
 
   it('sorts cleanly by expensive and chaotic', () => {

@@ -33,6 +33,7 @@ const NON_GROUPABLE_TYPES = new Set<AgentEventType>([
   'SESSION_START',
   'SESSION_END',
   'TOKEN_UPDATE',
+  'USER_PROMPT',
 ]);
 
 function titleCaseRole(role?: string): string {
@@ -110,6 +111,10 @@ export function formatActionLogLabel(ev: AgentEvent): string {
     }
     case 'ERROR':
       return 'Hit an error';
+    case 'USER_PROMPT': {
+      const idx = ev.promptIndex ?? (ev.isFollowUp ? 2 : 1);
+      return idx <= 1 ? 'Prompt #1' : `Follow-up #${idx}`;
+    }
     case 'TOKEN_UPDATE':
       if (ev.costUsd !== undefined && ev.costUsd >= MIN_DISPLAYABLE_BURN_USD) {
         return `Burning money ($${ev.costUsd.toFixed(2)})`;

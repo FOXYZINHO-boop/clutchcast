@@ -5,6 +5,7 @@ import path from 'node:path';
 import type { AgentMascotId, MatchReplay } from '../core/types.js';
 import { detectParser, parseAgentLog } from '../parsers/index.js';
 import { loadCustomFolders } from './config.js';
+import { liveUntilForMtime, LIVE_SCAN_INTERVAL_MS } from './liveSessions.js';
 
 export interface DiscoveredSessionFile {
   id: string;
@@ -174,13 +175,23 @@ async function isDirectory(dirPath: string): Promise<boolean> {
   }
 }
 
-function decodeProjectFolder(folderName: string): string {
-  const segments = folderName
-    .split(/[-_\\/]/)
-    .map((s) => s.trim())
-    .filter(Boolean);
-  const last = segments[segments.length - 1];
-  return last && last.length >= 2 ? last : 'workspace';
+const DEFAULT_PROJECT_NAMES = new Set([
+  'workspace',
+  'claude-workspace',
+  'codex-workspace',
+  'cursor-workspace',
+  'gemini-workspace',
+  'antigravity-workspace',
+]);
+
+function cleanProjectLabel(value: string): string {
+  return value.replace(/[\\/]+$/, '').split(/[\\/]/).at(-1)?.trim().replace(/\s+/g, ' ') || '';
+}
+
+function resolveProjectLabel(parsed: MatchReplay, fallback: string): string {
+  const name = cleanProjectLabel(parsed.projectName);
+  if (name && !DEFAULT_PROJECT_NAMES.has(name.toLowerCase())) return name;
+  return cleanProjectLabel(fallback) || name || 'Unknown project';
 }
 
 function shortPathHash(inputPath: string): string {
@@ -218,6 +229,7 @@ async function walkSessionFiles(
   out: DiscoveredSessionFile[],
   seenPaths: Set<string>,
   exactFileName?: string,
+  useFolderAsProject = true,
 ): Promise<void> {
   if (depth > MAX_WALK_DEPTH) return;
   let entries;
@@ -231,7 +243,9 @@ async function walkSessionFiles(
     const fullPath = path.join(currentDir, entry.name);
     if (entry.isDirectory()) {
       if (SKIPPED_DIRS.has(entry.name)) continue;
-      await walkSessionFiles(rootDir, fullPath, depth + 1, out, seenPaths, exactFileName);
+      await walkSessionFiles(
+        rootDir, fullPath, depth + 1, out, seenPaths, exactFileName, useFolderAsProject,
+      );
     } else if (entry.isFile()) {
       const lower = entry.name.toLowerCase();
       if (exactFileName) {
@@ -253,12 +267,9 @@ async function walkSessionFiles(
         out.push({
           id: deriveSessionId(rootDir, fullPath, entry.name),
           filePath: fullPath,
-          projectLabel:
-            lower === 'transcript.jsonl'
-              ? 'antigravity-workspace'
-              : topFolder
-                ? decodeProjectFolder(topFolder)
-                : 'workspace',
+          projectLabel: useFolderAsProject && lower !== 'transcript.jsonl'
+            ? topFolder || path.basename(rootDir)
+            : '',
           mtimeMs: stat.mtimeMs,
           sizeBytes: stat.size,
         });
@@ -272,6 +283,7 @@ async function walkSessionFiles(
 interface ScanSource {
   dir: string;
   exactFileName?: string;
+  useFolderAsProject?: boolean;
 }
 
 async function discoverFromSources(sources: readonly ScanSource[]): Promise<DiscoveredSessionFile[]> {
@@ -283,7 +295,9 @@ async function discoverFromSources(sources: readonly ScanSource[]): Promise<Disc
     const batch: DiscoveredSessionFile[] = [];
     const canonical = await fs.realpath(source.dir).catch(() => undefined);
     if (!canonical) continue;
-    await walkSessionFiles(canonical, canonical, 0, batch, seenPaths, source.exactFileName);
+    await walkSessionFiles(
+      canonical, canonical, 0, batch, seenPaths, source.exactFileName, source.useFolderAsProject,
+    );
     batch.sort((a, b) => b.mtimeMs - a.mtimeMs);
     combined.push(...batch.slice(0, MAX_PER_SOURCE_FILES));
   }
@@ -308,6 +322,7 @@ export async function discoverClaudeSessions(
   const defaultSources: ScanSource[] = getDefaultAgentFolderSpecs().map((s) => ({
     dir: s.path,
     exactFileName: s.exactFileName,
+    useFolderAsProject: false,
   }));
   const customDirs = await loadCustomFolders();
   return discoverFromSources([...defaultSources, ...customDirs.map((dir) => ({ dir }))]);
@@ -324,7 +339,13 @@ function canonicalSummaryAgent(agentLabel: string): { agent: string; mascotId: A
 }
 
 export class LocalSessionStore {
-  private readonly cache = new Map<string, { mtimeMs: number; replay: MatchReplay }>();
+  private readonly cache = new Map<
+    string,
+    { mtimeMs: number; sizeBytes: number; replay: MatchReplay }
+  >();
+  private readonly liveInstanceId = crypto.randomUUID();
+  private liveSequence = 0;
+  private liveSnapshot: { checkedAt: number; replays: MatchReplay[] } | undefined;
   private readonly uploaded = new Map<string, MatchReplay>();
 
   constructor(
@@ -335,6 +356,7 @@ export class LocalSessionStore {
   public async clearCache(): Promise<void> {
     await this.loading;
     this.cache.clear();
+    this.liveSnapshot = undefined;
   }
 
   public addUploadedReplay(replay: MatchReplay): void {
@@ -428,9 +450,25 @@ export class LocalSessionStore {
 
   private loading: Promise<MatchReplay[]> | undefined;
 
+  public loadLiveReplays(): Promise<MatchReplay[]> {
+    if (this.loading) return this.loading;
+    const snapshot = this.liveSnapshot;
+    if (snapshot && Date.now() - snapshot.checkedAt < LIVE_SCAN_INTERVAL_MS) {
+      return Promise.resolve(snapshot.replays);
+    }
+    return this.loadLocalReplays();
+  }
+
   public loadLocalReplays(): Promise<MatchReplay[]> {
     if (!this.loading) {
-      this.loading = this.scanLocalReplays().finally(() => { this.loading = undefined; });
+      this.loading = this.scanLocalReplays()
+        .then((replays) => {
+          this.liveSnapshot = { checkedAt: Date.now(), replays };
+          return replays;
+        })
+        .finally(() => {
+          this.loading = undefined;
+        });
     }
     return this.loading;
   }
@@ -445,6 +483,7 @@ export class LocalSessionStore {
           ...getDefaultAgentFolderSpecs().map((s) => ({
             dir: s.path,
             exactFileName: s.exactFileName,
+            useFolderAsProject: false,
           })),
           ...customDirs.map((dir) => ({ dir })),
         ];
@@ -479,11 +518,12 @@ export class LocalSessionStore {
 
     for (const item of files) {
       const cached = this.cache.get(item.filePath);
-      if (cached && cached.mtimeMs === item.mtimeMs) {
+      if (cached && cached.mtimeMs === item.mtimeMs && cached.sizeBytes === item.sizeBytes) {
         parsedFiles.push({ filePath: item.filePath, replay: cached.replay });
         continue;
       }
 
+      let parsedReplay: MatchReplay | undefined;
       try {
         const canonical = await fs.realpath(item.filePath);
         const sameFile = process.platform === 'win32'
@@ -508,23 +548,37 @@ export class LocalSessionStore {
         }
         const fileName = path.basename(item.filePath);
         const parser = detectParser(raw, fileName);
-        if (!parser) {
-          continue;
+        if (parser) {
+          const parsed = parseAgentLog(raw, {
+            id: item.id,
+            source: 'local',
+            fileName,
+            parserId: parser.id,
+          });
+          const liveUntil = liveUntilForMtime(item.mtimeMs);
+          // A recent, one-turn session can be opened before its first substantive action.
+          if (parsed.events.length > 2 || (parsed.stats.turns > 0 && liveUntil > Date.now())) {
+            parsedReplay = {
+              ...parsed,
+              projectName: resolveProjectLabel(parsed, item.projectLabel),
+              liveRevision: this.liveInstanceId + '-' + ++this.liveSequence,
+              liveUntil,
+            };
+            this.cache.set(item.filePath, {
+              mtimeMs: item.mtimeMs,
+              sizeBytes: item.sizeBytes,
+              replay: parsedReplay,
+            });
+          }
         }
-        const parsedReplay = parseAgentLog(raw, {
-          id: item.id,
-          projectName: item.projectLabel,
-          source: 'local',
-          fileName,
-          parserId: parser.id,
-        });
-        // Skip sessions that contained zero parseable actions beyond start/end
-        if (parsedReplay.events.length <= 2) continue;
-        this.cache.set(item.filePath, { mtimeMs: item.mtimeMs, replay: parsedReplay });
-        parsedFiles.push({ filePath: item.filePath, replay: parsedReplay });
       } catch {
-        // Ignore unreadable or corrupt session files
+        // A file in use can temporarily be unreadable. Retry on the next scan.
       }
+      // Keep the last readable snapshot when a writer has only partially saved the new version.
+      const retainPrevious = cached && liveUntilForMtime(item.mtimeMs) > Date.now();
+      const replay = parsedReplay ?? (retainPrevious ? cached.replay : undefined);
+      if (replay) parsedFiles.push({ filePath: item.filePath, replay });
+      else this.cache.delete(item.filePath);
     }
 
     // Resolve collisions in path order so a log's ID cannot change as files are updated.

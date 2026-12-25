@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import {
   formatHighlightLabel,
   type AgentEvent,
@@ -6,6 +6,12 @@ import {
   type MatchReplay,
 } from '../../core/index.js';
 import { sfxEngine } from '../audio/sfx.js';
+import {
+  eventIndexAt,
+  liveEdgeOffset,
+  remapReplayOffset,
+  type ReplayJump,
+} from '../utils/playerNavigation.js';
 
 export type PlaybackSpeed = 1 | 2 | 4 | 8;
 
@@ -21,6 +27,11 @@ export interface PlaybackShortcutHandlers {
   onToggleHighlights?: () => void;
   onToggleStats?: () => void;
   onEscape?: () => void;
+  onJump?: (kind: ReplayJump) => void;
+  onSetTrim?: (edge: 'in' | 'out') => void;
+  onPlayPause?: () => void;
+  onManualStep?: () => void;
+  disabled?: boolean;
 }
 
 export interface PlaybackState {
@@ -97,11 +108,13 @@ export function usePlayback(
   replay: MatchReplay,
   timelineMode = 'full',
   shortcuts?: PlaybackShortcutHandlers,
+  options: { defaultSpeed?: PlaybackSpeed; followLive?: boolean } = {},
 ): PlaybackState {
+  const { defaultSpeed = 2, followLive = false } = options;
   const [currentTimeMs, setCurrentTimeMs] = useState<number>(0);
   const [isPlaying, setIsPlaying] = useState<boolean>(true);
-  const [speed, setSpeed] = useState<PlaybackSpeed>(2);
-  const [muted, setMuted] = useState<boolean>(false);
+  const [speed, setSpeed] = useState<PlaybackSpeed>(defaultSpeed);
+  const [muted, setMuted] = useState(() => sfxEngine.isMuted());
   const [activeBanner, setActiveBanner] = useState<ActiveBanner | null>(null);
   const [shakeKey, setShakeKey] = useState<number>(0);
 
@@ -111,6 +124,9 @@ export function usePlayback(
   const lastFrameRef = useRef<number | null>(null);
   const shortcutsRef = useRef<PlaybackShortcutHandlers | undefined>(shortcuts);
   shortcutsRef.current = shortcuts;
+  const previousTimelineRef = useRef({ id: replay.id, mode: timelineMode, events: replay.events });
+  const liveOffsetMs = useMemo(() => liveEdgeOffset(replay.events), [replay.events]);
+  const playheadMs = followLive ? liveOffsetMs : currentTimeMs;
 
   const triggerBanner = useCallback((banner: ActiveBanner) => {
     setActiveBanner(banner);
@@ -124,7 +140,7 @@ export function usePlayback(
   }, []);
 
   // Reset timeline cleanly when switching to a different replay ID or timeline mode
-  useEffect(() => {
+  useLayoutEffect(() => {
     if (bannerTimerRef.current !== null) {
       window.clearTimeout(bannerTimerRef.current);
       bannerTimerRef.current = null;
@@ -135,6 +151,24 @@ export function usePlayback(
     lastTriggeredIndexRef.current = -1;
     lastFrameRef.current = null;
   }, [replay.id, timelineMode]);
+
+  useLayoutEffect(() => {
+    const previous = previousTimelineRef.current;
+    previousTimelineRef.current = { id: replay.id, mode: timelineMode, events: replay.events };
+    if (followLive) {
+      setCurrentTimeMs(liveOffsetMs);
+      setIsPlaying(false);
+      lastTriggeredIndexRef.current = eventIndexAt(replay.events, liveOffsetMs);
+    } else if (
+      previous.id === replay.id &&
+      previous.mode === timelineMode &&
+      previous.events !== replay.events
+    ) {
+      setCurrentTimeMs((offsetMs) =>
+        remapReplayOffset(previous.events, replay.events, offsetMs, replay.durationMs),
+      );
+    }
+  }, [replay.id, replay.events, replay.durationMs, timelineMode, followLive, liveOffsetMs]);
 
   // Cleanup banner timer on unmount
   useEffect(() => {
@@ -149,7 +183,7 @@ export function usePlayback(
 
   // 60 FPS requestAnimationFrame playback loop
   useEffect(() => {
-    if (!isPlaying) {
+    if (!isPlaying || followLive) {
       lastFrameRef.current = null;
       return;
     }
@@ -181,11 +215,12 @@ export function usePlayback(
       }
       lastFrameRef.current = null;
     };
-  }, [isPlaying, speed, replay.durationMs]);
+  }, [isPlaying, speed, replay.durationMs, followLive]);
 
+  const activeIndex = eventIndexAt(replay.events, playheadMs);
   const visibleEvents = useMemo(() => {
-    return replay.events.filter((e) => e.offsetMs <= currentTimeMs);
-  }, [replay.events, currentTimeMs]);
+    return replay.events.slice(0, activeIndex + 1);
+  }, [replay.events, activeIndex]);
 
   const activeEvent =
     visibleEvents.length > 0 ? (visibleEvents[visibleEvents.length - 1] ?? null) : null;
@@ -201,7 +236,7 @@ export function usePlayback(
     const newlyCrossed = visibleEvents.slice(startIdx, newIndex + 1);
     lastTriggeredIndexRef.current = newIndex;
 
-    if (!isPlaying) return;
+    if (!isPlaying || followLive) return;
 
     for (const ev of newlyCrossed) {
       sfxEngine.playForEvent(ev.type, ev.highlight);
@@ -264,6 +299,15 @@ export function usePlayback(
           sublabel: `${role} agent joined the arena`,
           tone: 'cyan',
         });
+      } else if (ev.type === 'USER_PROMPT' && (ev.isFollowUp || (ev.promptIndex ?? 0) >= 2)) {
+        const promptNum = ev.promptIndex ?? 2;
+        triggerBanner({
+          id: `${ev.id}-${Date.now()}`,
+          eyebrow: 'NEW PROMPT',
+          label: `FOLLOW-UP #${promptNum}`,
+          sublabel: 'Next round incoming',
+          tone: 'cyan',
+        });
       } else if (ev.type === 'SESSION_END') {
         const endLabel =
           replay.outcome === 'VICTORY'
@@ -288,6 +332,7 @@ export function usePlayback(
   }, [
     visibleEvents,
     isPlaying,
+    followLive,
     replay.outcome,
     replay.stats.totalCostUsd,
     replay.stats.turns,
@@ -308,12 +353,12 @@ export function usePlayback(
 
   const play = useCallback(() => {
     sfxEngine.unlock();
-    if (currentTimeMs >= replay.durationMs) {
+    if (playheadMs >= replay.durationMs) {
       lastTriggeredIndexRef.current = -1;
       setCurrentTimeMs(0);
     }
     setIsPlaying(true);
-  }, [currentTimeMs, replay.durationMs]);
+  }, [playheadMs, replay.durationMs]);
 
   const pause = useCallback(() => {
     setIsPlaying(false);
@@ -322,13 +367,13 @@ export function usePlayback(
   const togglePlay = useCallback(() => {
     sfxEngine.unlock();
     setIsPlaying((prev) => {
-      if (!prev && currentTimeMs >= replay.durationMs) {
+      if (!prev && playheadMs >= replay.durationMs) {
         lastTriggeredIndexRef.current = -1;
         setCurrentTimeMs(0);
       }
       return !prev;
     });
-  }, [currentTimeMs, replay.durationMs]);
+  }, [playheadMs, replay.durationMs]);
 
   const toggleMute = useCallback(() => {
     setMuted((prev) => {
@@ -341,15 +386,7 @@ export function usePlayback(
   const seekTo = useCallback(
     (offsetMs: number) => {
       const clamped = Math.max(0, Math.min(replay.durationMs, offsetMs));
-      let idx = -1;
-      for (let i = 0; i < replay.events.length; i += 1) {
-        if ((replay.events[i]?.offsetMs ?? Infinity) <= clamped) {
-          idx = i;
-        } else {
-          break;
-        }
-      }
-      lastTriggeredIndexRef.current = idx;
+      lastTriggeredIndexRef.current = eventIndexAt(replay.events, clamped);
       setCurrentTimeMs(clamped);
     },
     [replay.durationMs, replay.events],
@@ -358,22 +395,14 @@ export function usePlayback(
   const stepEvent = useCallback(
     (delta: -1 | 1) => {
       if (replay.events.length === 0) return;
-      let currentIdx = -1;
-      for (let i = 0; i < replay.events.length; i += 1) {
-        if ((replay.events[i]?.offsetMs ?? Infinity) <= currentTimeMs) {
-          currentIdx = i;
-        } else {
-          break;
-        }
-      }
-      const nextIdx = Math.max(0, Math.min(replay.events.length - 1, currentIdx + delta));
+      const nextIdx = Math.max(0, Math.min(replay.events.length - 1, activeIndex + delta));
       const targetEv = replay.events[nextIdx];
       if (!targetEv) return;
       setIsPlaying(false);
       lastTriggeredIndexRef.current = nextIdx;
       setCurrentTimeMs(targetEv.offsetMs);
     },
-    [currentTimeMs, replay.events],
+    [activeIndex, replay.events],
   );
 
   const restart = useCallback(() => {
@@ -383,10 +412,10 @@ export function usePlayback(
     setIsPlaying(true);
   }, []);
 
-  // Player Keyboard Shortcuts (Space, ArrowLeft/ArrowRight, M, H, S, Esc)
+  // Keep transport shortcuts out of text inputs and open dialogs.
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
-      if (e.metaKey || e.ctrlKey || e.altKey) return;
+      if (e.defaultPrevented || e.metaKey || e.ctrlKey || e.altKey) return;
 
       if (e.key === 'Escape') {
         if (shortcutsRef.current?.onEscape) {
@@ -395,22 +424,47 @@ export function usePlayback(
         return;
       }
 
-      if (isEditableTarget(e.target)) {
+      const handlers = shortcutsRef.current;
+      if (handlers?.disabled || isEditableTarget(e.target)) {
         return;
       }
 
       if (e.code === 'Space') {
         e.preventDefault();
-        togglePlay();
+        (handlers?.onPlayPause ?? togglePlay)();
       } else if (e.key === 'ArrowLeft') {
         e.preventDefault();
+        handlers?.onManualStep?.();
         stepEvent(-1);
       } else if (e.key === 'ArrowRight') {
         e.preventDefault();
+        handlers?.onManualStep?.();
         stepEvent(1);
       } else if (e.key === 'm' || e.key === 'M') {
         e.preventDefault();
         toggleMute();
+      } else if (
+        e.key === 'e' ||
+        e.key === 'E' ||
+        e.key === 'c' ||
+        e.key === 'C' ||
+        e.key === 'u' ||
+        e.key === 'U' ||
+        e.key === 'p' ||
+        e.key === 'P'
+      ) {
+        if (handlers?.onJump) {
+          const key = e.key.toLowerCase();
+          e.preventDefault();
+          handlers.onJump(
+            key === 'e' ? 'error' : key === 'c' ? 'clutch' : key === 'p' ? 'prompt' : 'subagent',
+          );
+        }
+      } else if (e.key === '[' || e.key === ']') {
+        if (handlers?.onSetTrim) {
+          e.preventDefault();
+          handlers.onSetTrim(e.key === '[' ? 'in' : 'out');
+        }
       } else if (e.key === 'h' || e.key === 'H') {
         if (shortcutsRef.current?.onToggleHighlights) {
           e.preventDefault();
@@ -427,11 +481,11 @@ export function usePlayback(
     return () => window.removeEventListener('keydown', onKeyDown);
   }, [togglePlay, stepEvent, toggleMute]);
 
-  const isAtEnd = replay.durationMs > 0 && currentTimeMs >= replay.durationMs;
+  const isAtEnd = !followLive && replay.durationMs > 0 && playheadMs >= replay.durationMs;
 
   return {
-    currentTimeMs,
-    isPlaying,
+    currentTimeMs: playheadMs,
+    isPlaying: followLive || isPlaying,
     speed,
     muted,
     visibleEvents,

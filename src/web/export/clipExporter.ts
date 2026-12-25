@@ -1,8 +1,11 @@
-import { drawTruncatedText } from './canvasText.js';
+import { drawModelId, drawTruncatedText } from './canvasText.js';
+import { exportMatchSlug } from './matchSlug.js';
+
 import {
   buildPlaybackTimeline,
   formatActionLogLabel,
   groupActionLogEvents,
+  isPublicModelId,
   sanitizeMatchReplay,
   type ActionLogEntry,
   type AgentEvent,
@@ -13,6 +16,8 @@ import {
   type TimelineMode,
 } from '../../core/index.js';
 import { sfxEngine } from '../audio/sfx.js';
+import { resolveExportClipRange, type ClipTrimRange } from '../utils/clipTrim.js';
+import { resolveLivePromptProgress } from '../utils/displayHelpers.js';
 import {
   computeArenaTelemetry,
   drawMascotMiniIcon,
@@ -23,6 +28,8 @@ import {
   type ArenaTelemetry,
 } from '../sprites/index.js';
 
+export { exportMatchSlug } from './matchSlug.js';
+
 export type ExportAspect = '16:9' | '9:16';
 export type ExportResolution = '720p' | '1080p';
 
@@ -31,6 +38,7 @@ export interface ExportClipOptions {
   streamerMode: boolean;
   startMs: number;
   endMs: number;
+  trimRange?: ClipTrimRange;
   aspect: ExportAspect;
   resolution: ExportResolution;
   playbackSpeed: number;
@@ -194,14 +202,87 @@ function resolveMascotId(replay: MatchReplay): AgentMascotId {
   return 'generic';
 }
 
-function prepareExportReplay(
+export interface ExportFrameHudMeta {
+  activeModel: string;
+  extraModelsCount: number;
+  currentPrompt: number;
+  totalPrompts: number;
+  promptCounterLabel: string | null;
+  isOneShotPrompt: boolean;
+}
+
+export function prepareExportReplay(
   replay: MatchReplay,
   streamerMode: boolean,
   customTitle?: string,
 ): MatchReplay {
   if (streamerMode) return sanitizeMatchReplay(replay);
-  const title = customTitle?.trim();
-  return title ? { ...replay, title } : replay;
+  const resolvedTitle = customTitle?.trim() || replay.conversationTitle?.trim() || replay.title;
+  return resolvedTitle !== replay.title ? { ...replay, title: resolvedTitle } : replay;
+}
+
+/**
+ * Resolves live HUD telemetry for exported video frames:
+ * - Active turn's exact model ID (updating live on mid-session model switches)
+ * - Distinct extra model count (+N)
+ * - Live PROMPT X/Y counter & 1-SHOT badge
+ */
+export function resolveExportFrameMeta(
+  replay: MatchReplay,
+  visibleEvents: readonly AgentEvent[],
+  streamerMode: boolean,
+): ExportFrameHudMeta {
+  const isDemo = replay.source === 'demo';
+  const allowModel = (raw?: string): boolean => {
+    const trimmed = raw?.trim() ?? '';
+    if (!trimmed || trimmed.toLowerCase() === 'unknown model') return false;
+    return !streamerMode || isDemo || isPublicModelId(trimmed);
+  };
+
+  let activeModel: string | undefined;
+  for (let i = visibleEvents.length - 1; i >= 0; i -= 1) {
+    const eventModel = visibleEvents[i]?.model?.trim();
+    if (eventModel) {
+      activeModel = allowModel(eventModel) ? eventModel : 'Unknown model';
+      break;
+    }
+  }
+  if (activeModel === undefined) {
+    const firstModel = replay.events.find((event) => event.model?.trim())?.model ?? replay.model;
+    activeModel = allowModel(firstModel) ? firstModel.trim() : 'Unknown model';
+  }
+
+  const distinctModels = new Set<string>();
+  const sourceModels =
+    replay.modelsUsed && replay.modelsUsed.length > 0
+      ? replay.modelsUsed
+      : replay.model
+        ? [replay.model]
+        : [];
+  for (const m of sourceModels) {
+    if (allowModel(m)) distinctModels.add(m.trim().toLowerCase());
+  }
+  if (activeModel !== 'Unknown model') {
+    distinctModels.add(activeModel.toLowerCase());
+  }
+  const extraModelsCount = Math.max(0, distinctModels.size - 1);
+
+  const { current: currentPrompt, total: totalPrompts } = resolveLivePromptProgress(
+    replay,
+    visibleEvents,
+  );
+
+  const promptCounterLabel = totalPrompts > 0 ? `PROMPT ${currentPrompt}/${totalPrompts}` : null;
+  const isOneShotPrompt = replay.outcome === 'VICTORY' && totalPrompts === 1;
+
+  return {
+    activeModel,
+    extraModelsCount,
+    currentPrompt,
+    totalPrompts,
+    promptCounterLabel,
+    isOneShotPrompt,
+  };
 }
 
 function buildGroupedExportLog(visibleEvents: AgentEvent[]): ActionLogEntry[] {
@@ -569,10 +650,11 @@ function renderHorizontalFighterCard(params: {
   scale: number;
   replay: MatchReplay;
   telemetry: ArenaTelemetry;
+  hudMeta: ExportFrameHudMeta;
   streamerMode: boolean;
   nowMs: number;
 }): void {
-  const { ctx, x, y, w, h, scale, replay, telemetry, streamerMode, nowMs } = params;
+  const { ctx, x, y, w, h, scale, replay, telemetry, hudMeta, streamerMode, nowMs } = params;
   const mascotId = resolveMascotId(replay);
   const palette = getMascotPalette(mascotId);
 
@@ -590,20 +672,50 @@ function renderHorizontalFighterCard(params: {
   const portraitY = Math.round(y + (h - portraitSize) / 2);
   drawMascotPortrait(ctx, mascotId, portraitX, portraitY, portraitSize, telemetry.mood);
 
-  // Identity block (cleanModelName + agentLabel + subtle match title)
+  // Identity block (exact live model + optional +N pill + agentLabel + match title)
   const idX = portraitX + portraitSize + 14 * scale;
-  const idMaxW = 370 * scale;
+  const idMaxW = 376 * scale;
 
   ctx.save();
-  // Clean Model Name
+  let modelMaxW = idMaxW;
+  let extraPillW = 0;
+  const extraText = hudMeta.extraModelsCount > 0 ? `+${hudMeta.extraModelsCount}` : null;
+  if (extraText) {
+    ctx.font = `700 ${11 * scale}px "JetBrains Mono", monospace`;
+    extraPillW = ctx.measureText(extraText).width + 12 * scale;
+    modelMaxW = Math.max(80 * scale, idMaxW - extraPillW - 8 * scale);
+  }
+
+  // Exact Live Model Name
   ctx.fillStyle = '#F8FAFC';
-  ctx.font = `700 ${22 * scale}px "Chakra Petch", sans-serif`;
-  drawTruncatedText(ctx, replay.cleanModelName || replay.model.toUpperCase(), idX, y + 36 * scale, idMaxW);
+  const renderedModelW = drawModelId(
+    ctx, hudMeta.activeModel, idX, y + 34 * scale, modelMaxW, 18.5 * scale, 13 * scale,
+  );
+
+  if (extraText && extraPillW > 0) {
+    const pillX = idX + renderedModelW + 8 * scale;
+    drawRoundedPill(
+      ctx,
+      pillX,
+      y + 18 * scale,
+      extraPillW,
+      19 * scale,
+      4 * scale,
+      'rgba(0, 240, 255, 0.14)',
+      'rgba(0, 240, 255, 0.55)',
+      1.1 * scale,
+    );
+    ctx.fillStyle = '#38BDF8';
+    ctx.font = `700 ${10.5 * scale}px "JetBrains Mono", monospace`;
+    ctx.textBaseline = 'middle';
+    ctx.fillText(extraText, pillX + 6 * scale, y + 28 * scale);
+    ctx.textBaseline = 'alphabetic';
+  }
 
   // Agent label pill
   const agentTag = replay.agentLabel || replay.agent.toUpperCase();
   ctx.font = `700 ${11 * scale}px "Chakra Petch", sans-serif`;
-  const tagW = ctx.measureText(agentTag).width + 16 * scale;
+  const tagW = Math.min(ctx.measureText(agentTag).width + 16 * scale, idMaxW * 0.55);
   drawRoundedPill(
     ctx,
     idX,
@@ -617,7 +729,7 @@ function renderHorizontalFighterCard(params: {
   );
   ctx.fillStyle = palette.highlight;
   ctx.textBaseline = 'middle';
-  ctx.fillText(agentTag, idX + 8 * scale, y + 58 * scale);
+  drawTruncatedText(ctx, agentTag, idX + 8 * scale, y + 58 * scale, tagW - 16 * scale);
 
   // Short match title next to agent tag
   ctx.fillStyle = '#CBD5E1';
@@ -682,10 +794,11 @@ function renderVerticalFighterCard(params: {
   scale: number;
   replay: MatchReplay;
   telemetry: ArenaTelemetry;
+  hudMeta: ExportFrameHudMeta;
   streamerMode: boolean;
   nowMs: number;
 }): void {
-  const { ctx, x, y, w, h, scale, replay, telemetry, streamerMode, nowMs } = params;
+  const { ctx, x, y, w, h, scale, replay, telemetry, hudMeta, streamerMode, nowMs } = params;
   const mascotId = resolveMascotId(replay);
   const palette = getMascotPalette(mascotId);
 
@@ -705,27 +818,40 @@ function renderVerticalFighterCard(params: {
 
   drawMascotPortrait(ctx, mascotId, portraitX, portraitY, portraitSize, telemetry.mood);
 
-  // Right of portrait: brand + PRIVATE badge + huge cleanModelName + agentLabel
+  // Right of portrait: brand/PRIVATE badge + agentLabel + PROMPT X/Y + 1-SHOT + exact live model
   const textX = portraitX + portraitSize + 16 * scale;
   const rightEdge = x + w - innerPad;
 
   // Discrete PRIVATE badge on top-right if streamerMode ON
+  let reservedRightW = 0;
   if (streamerMode) {
-    drawLockBadge(ctx, rightEdge, portraitY, scale, true);
+    reservedRightW = drawLockBadge(ctx, rightEdge, portraitY, scale, true) + 8 * scale;
   } else {
     ctx.save();
     ctx.textAlign = 'right';
     ctx.fillStyle = '#00F0FF';
     ctx.font = `700 ${13 * scale}px "Chakra Petch", sans-serif`;
     ctx.fillText('CLUTCHCAST', rightEdge, portraitY + 17 * scale);
+    reservedRightW = ctx.measureText('CLUTCHCAST').width + 12 * scale;
     ctx.restore();
   }
 
-  // Agent label pill
+  // Top badge row: Agent label + live PROMPT X/Y + optional 1-SHOT badge
   const agentTag = replay.agentLabel || replay.agent.toUpperCase();
   ctx.save();
   ctx.font = `700 ${13 * scale}px "Chakra Petch", sans-serif`;
-  const tagW = ctx.measureText(agentTag).width + 20 * scale;
+  const maxBadgeRight = rightEdge - reservedRightW;
+  const badgeGap = 8 * scale;
+  const agentTextW = ctx.measureText(agentTag).width;
+  ctx.font = `700 ${11.5 * scale}px "JetBrains Mono", monospace`;
+  const promptW = hudMeta.promptCounterLabel
+    ? ctx.measureText(hudMeta.promptCounterLabel).width + 14 * scale
+    : 0;
+  ctx.font = `700 ${11.5 * scale}px "Chakra Petch", sans-serif`;
+  const oneShotW = hudMeta.isOneShotPrompt ? ctx.measureText('1-SHOT').width + 14 * scale : 0;
+  const reservedBadgesW = (promptW ? promptW + badgeGap : 0)
+    + (oneShotW ? oneShotW + badgeGap : 0);
+  const tagW = Math.min(agentTextW + 18 * scale, maxBadgeRight - textX - reservedBadgesW);
   drawRoundedPill(
     ctx,
     textX,
@@ -739,19 +865,89 @@ function renderVerticalFighterCard(params: {
   );
   ctx.fillStyle = palette.highlight;
   ctx.textBaseline = 'middle';
-  ctx.fillText(agentTag, textX + 10 * scale, portraitY + 13.5 * scale);
+  ctx.font = `700 ${13 * scale}px "Chakra Petch", sans-serif`;
+  drawTruncatedText(ctx, agentTag, textX + 9 * scale, portraitY + 13.5 * scale, tagW - 18 * scale);
 
-  // Huge super-legible Clean Model Name
+  let badgeX = textX + tagW + badgeGap;
+
+  if (hudMeta.promptCounterLabel) {
+    ctx.font = `700 ${11.5 * scale}px "JetBrains Mono", monospace`;
+    const pW = ctx.measureText(hudMeta.promptCounterLabel).width + 14 * scale;
+    if (badgeX + pW <= maxBadgeRight) {
+      drawRoundedPill(
+        ctx,
+        badgeX,
+        portraitY + 1 * scale,
+        pW,
+        24 * scale,
+        4 * scale,
+        'rgba(56, 189, 248, 0.14)',
+        'rgba(56, 189, 248, 0.5)',
+        1.2 * scale,
+      );
+      ctx.fillStyle = '#38BDF8';
+      ctx.fillText(hudMeta.promptCounterLabel, badgeX + 7 * scale, portraitY + 13.5 * scale);
+      badgeX += pW + 6 * scale;
+    }
+  }
+
+  if (hudMeta.isOneShotPrompt) {
+    ctx.font = `700 ${11.5 * scale}px "Chakra Petch", sans-serif`;
+    const osW = ctx.measureText('1-SHOT').width + 14 * scale;
+    if (badgeX + osW <= maxBadgeRight) {
+      drawRoundedPill(
+        ctx,
+        badgeX,
+        portraitY + 1 * scale,
+        osW,
+        24 * scale,
+        4 * scale,
+        'rgba(16, 185, 129, 0.18)',
+        'rgba(16, 185, 129, 0.7)',
+        1.2 * scale,
+      );
+      ctx.fillStyle = '#34D399';
+      ctx.fillText('1-SHOT', badgeX + 7 * scale, portraitY + 13.5 * scale);
+    }
+  }
+
+  // Exact Live Model Name + optional +N models pill
+  const extraText = hudMeta.extraModelsCount > 0 ? `+${hudMeta.extraModelsCount}` : null;
+  let extraPillW = 0;
+  if (extraText) {
+    ctx.font = `700 ${13 * scale}px "JetBrains Mono", monospace`;
+    extraPillW = ctx.measureText(extraText).width + 14 * scale;
+  }
+  const availModelW = Math.max(
+    110 * scale,
+    rightEdge - textX - (extraPillW > 0 ? extraPillW + 10 * scale : 0),
+  );
+
   ctx.textBaseline = 'alphabetic';
   ctx.fillStyle = '#F8FAFC';
-  ctx.font = `700 ${32 * scale}px "Chakra Petch", sans-serif`;
-  drawTruncatedText(
-    ctx,
-    replay.cleanModelName || replay.model.toUpperCase(),
-    textX,
-    portraitY + 66 * scale,
-    Math.max(120 * scale, rightEdge - textX),
+  drawModelId(
+    ctx, hudMeta.activeModel, textX, portraitY + 64 * scale, availModelW, 26 * scale, 16 * scale,
   );
+
+  if (extraText && extraPillW > 0) {
+    const pillX = rightEdge - extraPillW;
+    drawRoundedPill(
+      ctx,
+      pillX,
+      portraitY + 42 * scale,
+      extraPillW,
+      24 * scale,
+      5 * scale,
+      'rgba(0, 240, 255, 0.14)',
+      'rgba(0, 240, 255, 0.55)',
+      1.3 * scale,
+    );
+    ctx.fillStyle = '#38BDF8';
+    ctx.font = `700 ${12.5 * scale}px "JetBrains Mono", monospace`;
+    ctx.textBaseline = 'middle';
+    ctx.fillText(extraText, pillX + 7 * scale, portraitY + 54.5 * scale);
+    ctx.textBaseline = 'alphabetic';
+  }
 
   // Subtle brand + title line under model name
   ctx.fillStyle = '#CBD5E1';
@@ -1381,16 +1577,17 @@ function renderVerticalBottomPanel(params: {
     drawRoundedPill(ctx, railX, railY, fillW, railH, railH / 2, grad);
   }
 
-  // Event ticks on progress rail
+  // Event ticks on progress rail (including USER_PROMPT markers)
   for (const ev of replay.events) {
     if (
       ev.type === 'HIGHLIGHT' ||
       ev.type === 'BIG_BUILD_WIN' ||
       ev.type === 'TEST_FAIL' ||
-      ev.type === 'PANIC_DELETE'
+      ev.type === 'PANIC_DELETE' ||
+      ev.type === 'USER_PROMPT'
     ) {
       const mx = railX + (ev.offsetMs / Math.max(1, replay.durationMs)) * railW;
-      ctx.fillStyle = eventTypeDisplayTone(ev.type);
+      ctx.fillStyle = ev.type === 'USER_PROMPT' ? '#38BDF8' : eventTypeDisplayTone(ev.type);
       ctx.fillRect(mx - 1.5 * scale, railY - 3 * scale, 3 * scale, railH + 6 * scale);
     }
   }
@@ -1446,10 +1643,11 @@ function renderHorizontalBottomBar(params: {
       ev.type === 'HIGHLIGHT' ||
       ev.type === 'BIG_BUILD_WIN' ||
       ev.type === 'TEST_FAIL' ||
-      ev.type === 'TEST_PASS'
+      ev.type === 'TEST_PASS' ||
+      ev.type === 'USER_PROMPT'
     ) {
       const mx = railX + (ev.offsetMs / Math.max(1, replay.durationMs)) * railW;
-      ctx.fillStyle = eventTypeDisplayTone(ev.type);
+      ctx.fillStyle = ev.type === 'USER_PROMPT' ? '#38BDF8' : eventTypeDisplayTone(ev.type);
       ctx.fillRect(mx - 1.5 * scale, railY - 3 * scale, 3 * scale, railH + 6 * scale);
     }
   }
@@ -1504,6 +1702,7 @@ export function renderExportFrame(params: {
   const scale = aspect === '16:9' ? width / 1280 : width / 720;
   const visibleEvents = replay.events.filter((e) => e.offsetMs <= currentTimeMs);
   const telemetry = computeArenaTelemetry(replay, visibleEvents, currentTimeMs);
+  const hudMeta = resolveExportFrameMeta(replay, visibleEvents, streamerMode);
 
   let liveCost = 0;
   for (const ev of visibleEvents) {
@@ -1538,6 +1737,7 @@ export function renderExportFrame(params: {
       scale,
       replay,
       telemetry,
+      hudMeta,
       streamerMode,
       nowMs,
     });
@@ -1575,6 +1775,49 @@ export function renderExportFrame(params: {
     ctx.fillStyle = '#F8FAFC';
     ctx.font = `700 ${12 * scale}px "Chakra Petch", sans-serif`;
     ctx.fillText('LIVE ARENA', arenaX + 25 * scale, bodyY + 19 * scale);
+
+    // Live PROMPT X/Y & 1-SHOT badges aligned cleanly in the Arena header bar
+    let headerRightX = arenaX + arenaW - 12 * scale;
+    if (hudMeta.isOneShotPrompt) {
+      ctx.font = `700 ${10.5 * scale}px "Chakra Petch", sans-serif`;
+      const osW = ctx.measureText('1-SHOT').width + 14 * scale;
+      const osX = headerRightX - osW;
+      drawRoundedPill(
+        ctx,
+        osX,
+        bodyY + 6 * scale,
+        osW,
+        18 * scale,
+        4 * scale,
+        'rgba(16, 185, 129, 0.18)',
+        'rgba(16, 185, 129, 0.7)',
+        1.1 * scale,
+      );
+      ctx.fillStyle = '#34D399';
+      ctx.textBaseline = 'middle';
+      ctx.fillText('1-SHOT', osX + 7 * scale, bodyY + 15.5 * scale);
+      headerRightX = osX - 8 * scale;
+    }
+    if (hudMeta.promptCounterLabel) {
+      ctx.font = `700 ${10.5 * scale}px "JetBrains Mono", monospace`;
+      const pW = ctx.measureText(hudMeta.promptCounterLabel).width + 14 * scale;
+      const pX = headerRightX - pW;
+      drawRoundedPill(
+        ctx,
+        pX,
+        bodyY + 6 * scale,
+        pW,
+        18 * scale,
+        4 * scale,
+        'rgba(56, 189, 248, 0.14)',
+        'rgba(56, 189, 248, 0.5)',
+        1.1 * scale,
+      );
+      ctx.fillStyle = '#38BDF8';
+      ctx.textBaseline = 'middle';
+      ctx.fillText(hudMeta.promptCounterLabel, pX + 7 * scale, bodyY + 15.5 * scale);
+    }
+
     ctx.strokeStyle = '#222B3C';
     ctx.beginPath();
     ctx.moveTo(arenaX, bodyY + arenaHeaderH);
@@ -1650,6 +1893,7 @@ export function renderExportFrame(params: {
       scale,
       replay,
       telemetry,
+      hudMeta,
       streamerMode,
       nowMs,
     });
@@ -1723,6 +1967,7 @@ function createMapLayoutForAspect(
 interface ExportAudioCapture {
   audioCtx: AudioContext;
   dest: MediaStreamAudioDestinationNode;
+  sfxGain: GainNode;
   keepAliveOsc: OscillatorNode;
 }
 
@@ -1749,6 +1994,10 @@ function tryInitExportAudio(): ExportAudioCapture | null {
       return null;
     }
 
+    const sfxGain = audioCtx.createGain();
+    sfxGain.gain.value = sfxEngine.getVolume() / 100;
+    sfxGain.connect(dest);
+
     // Near-silent keep-alive oscillator ensures Chromium keeps the audio track active from frame 0
     const keepAliveOsc = audioCtx.createOscillator();
     const keepAliveGain = audioCtx.createGain();
@@ -1758,7 +2007,7 @@ function tryInitExportAudio(): ExportAudioCapture | null {
     keepAliveGain.connect(dest);
     keepAliveOsc.start();
 
-    return { audioCtx, dest, keepAliveOsc };
+    return { audioCtx, dest, sfxGain, keepAliveOsc };
   } catch {
     void audioCtx?.close().catch(() => {});
     return null;
@@ -1775,7 +2024,7 @@ export async function exportReplayClip(options: ExportClipOptions): Promise<Expo
   let workingReplay = options.replay;
   let requestedStartMs = options.startMs;
   let requestedEndMs = options.endMs;
-  if (workingReplay.durationMs > MAX_UNPACED_EXPORT_MS) {
+  if (!options.trimRange && workingReplay.durationMs > MAX_UNPACED_EXPORT_MS) {
     const rawDuration = Math.max(1, workingReplay.durationMs);
     const paced = buildPlaybackTimeline(workingReplay, {
       smartPacing: true,
@@ -1793,8 +2042,11 @@ export async function exportReplayClip(options: ExportClipOptions): Promise<Expo
   const { width, height } = getExportDimensions(options.aspect, options.resolution);
   const fps = options.fps ?? 30;
   const speed = Math.max(0.5, options.playbackSpeed);
-  const startMs = Math.max(0, Math.min(requestedStartMs, safeReplay.durationMs - 500));
-  const endMs = Math.min(safeReplay.durationMs, Math.max(startMs + 500, requestedEndMs));
+  const { startMs, endMs } = resolveExportClipRange(
+    { startMs: requestedStartMs, endMs: requestedEndMs },
+    safeReplay.durationMs,
+    options.trimRange,
+  );
 
   const canvas = document.createElement('canvas');
   canvas.width = width;
@@ -1819,6 +2071,7 @@ export async function exportReplayClip(options: ExportClipOptions): Promise<Expo
   let chosenExtension = codec.extension;
   let hasAudio = false;
   let recorder: MediaRecorder | undefined;
+  let abortRecording: (() => void) | undefined;
   const videoBitsPerSecond = options.resolution === '1080p' ? 6_000_000 : 3_500_000;
 
   try {
@@ -1855,6 +2108,9 @@ export async function exportReplayClip(options: ExportClipOptions): Promise<Expo
     chosenExtension = chosenMime.startsWith('video/mp4') ? 'mp4' : chosenExtension;
     const chunks: BlobPart[] = [];
     let recordingError: Error | undefined;
+    let encoderStarted = false;
+    activeRecorder.onstart = () => { encoderStarted = true; };
+    let finishFrameWait: (() => void) | undefined;
     const stopped = new Promise<Blob | Error>((resolve) => {
       activeRecorder.ondataavailable = (ev) => {
         if (ev.data?.size) chunks.push(ev.data);
@@ -1862,13 +2118,21 @@ export async function exportReplayClip(options: ExportClipOptions): Promise<Expo
       activeRecorder.onerror = () => {
         recordingError = new Error('Video recording encountered an encoding error.');
         resolve(recordingError);
+        finishFrameWait?.();
       };
       activeRecorder.onstop = () => resolve(new Blob(chunks, { type: chosenMime }));
+      abortRecording = () => {
+        resolve(new Error('Clip export cancelled.'));
+        finishFrameWait?.();
+      };
+      options.signal?.addEventListener('abort', abortRecording, { once: true });
     });
 
-    const realDurationMs = Math.max(1200, (endMs - startMs) / speed);
+    const minimumRecordingMs = options.trimRange ? 0 : 1200;
+    const realDurationMs = Math.max(minimumRecordingMs, (endMs - startMs) / speed);
     const frameIntervalMs = 1000 / fps;
     const totalFrames = Math.ceil(realDurationMs / frameIntervalMs);
+    const recordingStartedAt = performance.now();
 
     let audioEventIndex = 0;
     while (audioEventIndex < safeReplay.events.length &&
@@ -1892,7 +2156,7 @@ export async function exportReplayClip(options: ExportClipOptions): Promise<Expo
           if (ev.type === 'TOKEN_UPDATE' || ev.type === 'THINKING') continue;
           if (playedThisFrame < 2) {
             sfxEngine.playIntoDestination(
-              audioCapture.dest,
+              audioCapture.sfxGain,
               audioCapture.audioCtx,
               ev.type,
               ev.highlight,
@@ -1915,9 +2179,34 @@ export async function exportReplayClip(options: ExportClipOptions): Promise<Expo
       });
 
       options.onProgress?.(Math.min(99, Math.round(t * 100)));
-      await new Promise((r) => window.setTimeout(r, frameIntervalMs));
+      if (options.signal?.aborted) throw new Error('Clip export cancelled.');
+      const nextFrameAt = recordingStartedAt + (frame + 1) * frameIntervalMs;
+      await new Promise<void>((resolve) => {
+        const timer = window.setTimeout(resolve, Math.max(0, nextFrameAt - performance.now()));
+        finishFrameWait = () => {
+          window.clearTimeout(timer);
+          resolve();
+        };
+      });
+      finishFrameWait = undefined;
     }
 
+    // On a cold encoder a short trim can finish before Edge has accepted its
+    // first frame. Wait for startup without advancing beyond the out marker.
+    if (!encoderStarted && !chunks.length && !options.signal?.aborted &&
+        !recordingError && activeRecorder.state === 'recording') {
+      // Keep the live audio track from extending the clip while video drains.
+      if (hasAudio && audioCapture) void audioCapture.audioCtx.suspend().catch(() => {});
+      await new Promise<void>((resolve) => {
+        const timer = window.setTimeout(resolve, 2_000);
+        finishFrameWait = () => {
+          window.clearTimeout(timer);
+          resolve();
+        };
+        activeRecorder.onstart = finishFrameWait;
+      });
+      finishFrameWait = undefined;
+    }
     if (activeRecorder.state !== 'inactive') {
       activeRecorder.stop();
     }
@@ -1940,10 +2229,12 @@ export async function exportReplayClip(options: ExportClipOptions): Promise<Expo
       hasAudio,
     };
   } finally {
+    if (abortRecording) options.signal?.removeEventListener('abort', abortRecording);
     if (recorder && recorder.state !== 'inactive') {
       try { recorder.stop(); } catch { /* It may already be stopping. */ }
     }
     if (recorder) {
+      recorder.onstart = null;
       recorder.ondataavailable = null;
       recorder.onerror = null;
       recorder.onstop = null;
@@ -1960,10 +2251,6 @@ function closeExportAudio(capture: ExportAudioCapture): void {
   }
 }
 
-export function exportMatchSlug(id: string, streamerMode: boolean): string {
-  if (streamerMode && !/^(?:(?:match|upload)-[a-f0-9-]{32,36}|demo-[a-z]+-[a-z]+)$/.test(id)) return 'private-match';
-  return id.replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 14) || 'match';
-}
 
 /**
  * Fallback PNG keyframe snapshot exporter (also ideal for instant 16:9 / 9:16 social cards).

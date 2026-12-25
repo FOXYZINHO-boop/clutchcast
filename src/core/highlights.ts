@@ -149,6 +149,7 @@ export function detectHighlights(
   if (
     outcome === 'VICTORY' &&
     hasAction &&
+    (stats.totalPrompts === undefined || stats.totalPrompts === 1) &&
     stats.turns <= cfg.oneShotMaxTurns &&
     stats.testsFailed === 0 &&
     stats.errors === 0

@@ -1,11 +1,15 @@
 import { previewJsonl } from './preview.js';
+import { initialTimestamp, parseTimestamp } from './timestamp.js';
+import { isSyntheticMessage, readHumanMessage } from './message.js';
 import {
   calculateTokenCostUsd,
   detectHighlights,
   estimateReasoningEffort,
+  extractConversationTitle,
   formatCleanModelName,
   formatHighlightLabel,
   generateMatchTitle,
+  SessionModelTracker,
   stripAbsolutePrefix,
   type AgentEvent,
   type MatchOutcome,
@@ -77,17 +81,6 @@ function shortBaseName(filePath: string): string {
   const norm = filePath.replace(/\\/g, '/');
   const idx = norm.lastIndexOf('/');
   return idx >= 0 ? norm.slice(idx + 1) : norm;
-}
-
-function parseTimestamp(raw: unknown, fallbackMs: number): number {
-  if (typeof raw === 'number' && Number.isFinite(raw)) {
-    return raw < 1e12 ? Math.round(raw * 1000) : Math.round(raw);
-  }
-  if (typeof raw === 'string' && raw.trim()) {
-    const parsed = Date.parse(raw);
-    if (!Number.isNaN(parsed)) return parsed;
-  }
-  return fallbackMs;
 }
 
 function parseEffort(raw: unknown): ReasoningEffort | undefined {
@@ -340,8 +333,10 @@ export class CodexParser implements AgentParser {
                 const r = asRecord(item);
                 if (r) entries.push(r);
               }
-              parsedWholeJson = true;
+            } else if (!asRecord(rec.session_meta)) {
+              entries.push(rec);
             }
+            parsedWholeJson = true;
           }
         }
       } catch {
@@ -372,9 +367,11 @@ export class CodexParser implements AgentParser {
     const pendingCalls = new Map<string, PendingCodexCall>();
 
     let sessionId = options.id ?? '';
-    let model = 'codex-1';
+    const modelTracker = new SessionModelTracker();
     let cwd: string | undefined;
+    let metaTitle: string | undefined = options.title;
     let firstPrompt: string | undefined;
+    let promptCount = 0;
 
     let currentTurn = 0;
     let eventCounter = 0;
@@ -438,26 +435,55 @@ export class CodexParser implements AgentParser {
     };
 
     const pushEvent = (ev: Omit<AgentEvent, 'id' | 'offsetMs'>): void => {
-      rawEvents.push({ id: nextId(), ...ev });
+      const activeModel = modelTracker.current();
+      rawEvents.push({
+        id: nextId(),
+        ...(activeModel && ev.model === undefined ? { model: activeModel } : {}),
+        ...ev,
+      });
     };
 
     const isRecentFail = (): boolean =>
       consecutiveFails > 0 || (lastFailTs > 0 && lastTimestampMs - lastFailTs <= 45_000);
 
-    const beginTurn = (text: string) => {
+    let previousPrompt: { source: 'event' | 'item'; text: string; timestamp: number } | undefined;
+
+    const beginTurn = (text: string, source: 'event' | 'item', timestamp: number) => {
+      if (!text) return;
+      const comparableText = text.trim().replace(/\s+/g, ' ');
+      if (
+        previousPrompt &&
+        previousPrompt.source !== source &&
+        previousPrompt.text === comparableText &&
+        (!Number.isFinite(timestamp) || !Number.isFinite(previousPrompt.timestamp) ||
+          Math.abs(timestamp - previousPrompt.timestamp) <= 2_000)
+      ) {
+        previousPrompt = undefined;
+        return;
+      }
+      previousPrompt = { source, text: comparableText, timestamp };
+      promptCount += 1;
       currentTurn += 1;
       if (!hasTurnContext) explicitTurnEffort = undefined;
       hasTurnContext = false;
       currentEffort = explicitTurnEffort ?? 'low';
       latestDecision = undefined;
-      if (!firstPrompt) firstPrompt = truncate(text, 220);
+      const cleanedPrompt = truncate(text, 220);
+      if (!firstPrompt) firstPrompt = text.trim().slice(0, 4_000);
+      pushEvent({
+        type: 'USER_PROMPT',
+        timestamp: lastTimestampMs,
+        turn: currentTurn,
+        promptIndex: promptCount,
+        isFollowUp: promptCount >= 2,
+        summary: promptCount === 1 ? 'Prompt #1' : `Follow-up #${promptCount}`,
+        detail: cleanedPrompt,
+        reasoningEffort: 'low',
+        cumulativeCostUsd: stats.totalCostUsd,
+        cumulativeTokens: stats.totalTokens,
+        severity: 'info',
+      });
     };
-
-    const hasUserEvents = entries.some((entry) => {
-      const payload = asRecord(entry.payload);
-      return entry.type === 'event_msg' && payload?.type === 'user_message' &&
-        Boolean((asString(payload.message) ?? asString(payload.text))?.trim());
-    });
 
     const recordUsageDelta = (delta: TokenUsage, thinkingCharsForStep = 0): void => {
       const cacheRead = Math.min(delta.input, delta.cacheRead ?? 0);
@@ -465,7 +491,7 @@ export class CodexParser implements AgentParser {
       const total = delta.input + delta.output;
       if (total <= 0) return;
       const billed = { ...delta, input: delta.input - cacheRead - cacheWrite, cacheRead, cacheWrite };
-      const costUsd = calculateTokenCostUsd(billed, model);
+      const costUsd = calculateTokenCostUsd(billed, modelTracker.current());
       stats.inputTokens += delta.input;
       stats.outputTokens += delta.output;
       stats.cacheReadTokens += delta.cacheRead ?? 0;
@@ -968,7 +994,12 @@ export class CodexParser implements AgentParser {
 
     for (const entry of entries) {
       const fallbackTs = hasExplicitStartTs ? lastTimestampMs + 1_100 : Date.now();
-      const ts = parseTimestamp(entry.timestamp, fallbackTs);
+      const parsedTs = parseTimestamp(entry.timestamp, NaN);
+      const ts = Number.isFinite(parsedTs)
+        ? parsedTs
+        : hasExplicitStartTs
+          ? fallbackTs
+          : initialTimestamp(entries, (item) => item.timestamp, fallbackTs);
       if (!hasExplicitStartTs) {
         startTimestampMs = ts;
         lastTimestampMs = ts;
@@ -985,12 +1016,13 @@ export class CodexParser implements AgentParser {
           sessionId = (asString(payload.id) ?? asString(payload.session_id))!;
         }
         if (!cwd && asString(payload.cwd)) cwd = asString(payload.cwd);
-        if (asString(payload.model)) model = asString(payload.model)!;
+        if (!metaTitle) metaTitle = asString(payload.title)?.trim() || undefined;
+        if (asString(payload.model)) modelTracker.record(asString(payload.model));
         continue;
       }
 
       if (outerType === 'token_usage_record') {
-        if (asString(payload.model)) model = asString(payload.model)!;
+        if (asString(payload.model)) modelTracker.record(asString(payload.model));
         const threadUsage = asRecord(payload.thread_token_usage);
         const singleUsage = asRecord(payload.usage);
         if (threadUsage) {
@@ -1009,7 +1041,7 @@ export class CodexParser implements AgentParser {
 
       if (outerType === 'turn_context') {
         hasTurnContext = true;
-        if (asString(payload.model)) model = asString(payload.model)!;
+        if (asString(payload.model)) modelTracker.record(asString(payload.model));
         if (!cwd && asString(payload.cwd)) cwd = asString(payload.cwd);
         explicitTurnEffort =
           parseEffort(payload.effort) ??
@@ -1021,17 +1053,18 @@ export class CodexParser implements AgentParser {
       if (outerType === 'event_msg') {
         const pt = asString(payload.type) ?? '';
         if (pt === 'user_message') {
-          const msg = asString(payload.message) ?? asString(payload.text) ?? '';
-          if (msg.trim()) {
-            beginTurn(msg);
+          if (!isSyntheticMessage(entry) && !isSyntheticMessage(payload)) {
+            beginTurn(readHumanMessage(payload.content ?? payload.message ?? payload.text), 'event', parsedTs);
           }
           continue;
         }
+        if (pt === 'turn_started' || pt === 'turn_completed') previousPrompt = undefined;
         if (pt === 'turn_aborted') {
           interrupted = true;
           continue;
         }
         if (pt === 'agent_reasoning') {
+          previousPrompt = undefined;
           const text = asString(payload.text) ?? '';
           if (text.trim()) {
             latestDecision = cleanDecision(text);
@@ -1069,6 +1102,7 @@ export class CodexParser implements AgentParser {
           continue;
         }
         if (pt === 'agent_message') {
+          previousPrompt = undefined;
           stepSequence += 1;
           const text = asString(payload.message) ?? asString(payload.text) ?? '';
           if (text.trim().length >= 40) {
@@ -1098,6 +1132,10 @@ export class CodexParser implements AgentParser {
 
       // response_item or top-level item
       const itemType = asString(payload.type) ?? '';
+      if (outerType === 'response_item' || outerType === itemType) {
+        modelTracker.record(asString(payload.model) ?? asString(entry.model));
+      }
+      if (itemType !== 'message' || payload.role === 'assistant') previousPrompt = undefined;
       if (itemType === 'message') {
         const role = asString(payload.role);
         const content = payload.content;
@@ -1113,8 +1151,10 @@ export class CodexParser implements AgentParser {
                   .filter(Boolean)
                   .join(' ')
               : '';
-        if (role === 'user' && text.trim() && !hasUserEvents) {
-          beginTurn(text);
+        if (role === 'user') {
+          if (!isSyntheticMessage(entry) && !isSyntheticMessage(payload)) {
+            beginTurn(readHumanMessage(content), 'item', parsedTs);
+          }
         } else if (role === 'assistant' && text.trim()) {
           stepSequence += 1;
           if (text.trim().length >= 40) {
@@ -1174,6 +1214,8 @@ export class CodexParser implements AgentParser {
 
     stats.turns = Math.max(currentTurn, rawEvents.length > 0 ? 1 : 0);
     stats.filesTouched = seenFiles.size;
+    stats.totalPrompts = promptCount;
+    stats.followUps = Math.max(0, promptCount - 1);
 
     const finalTimestampMs = Math.max(startTimestampMs + 1_000, lastTimestampMs + 1_000);
 
@@ -1280,21 +1322,29 @@ export class CodexParser implements AgentParser {
 
     const resolvedId = sessionId || `codex-${startTimestampMs}`;
     const resolvedProject = extractProjectName(cwd, options.projectName);
+    const titleInput = {
+      id: resolvedId,
+      outcome,
+      badges,
+      stats,
+      events: withHighlights,
+      firstPrompt,
+    };
     const resolvedTitle =
-      options.title ||
-      generateMatchTitle(
-        { id: resolvedId, outcome, badges, stats, events: withHighlights, firstPrompt },
-        { streamerMode: false },
-      );
+      (metaTitle && truncate(metaTitle, 64)) || generateMatchTitle(titleInput, { streamerMode: false });
+    const conversationTitle = extractConversationTitle(metaTitle, firstPrompt, titleInput);
+    const { primaryModel, modelsUsed } = modelTracker.resolve('Unknown model');
 
     return {
       id: resolvedId,
       title: resolvedTitle,
+      conversationTitle,
       agent: this.displayName,
-      model,
+      model: primaryModel,
+      modelsUsed,
       mascotId: 'codex',
       agentLabel: 'CODEX',
-      cleanModelName: formatCleanModelName(model),
+      cleanModelName: formatCleanModelName(primaryModel),
       projectName: resolvedProject,
       source: options.source ?? 'local',
       startedAt: new Date(startTimestampMs).toISOString(),
@@ -1304,7 +1354,8 @@ export class CodexParser implements AgentParser {
       highlights,
       stats,
       files: Array.from(new Set(Array.from(seenFiles).map((f) => stripAbsolutePrefix(f) || f))),
-      firstPrompt,
+      firstPrompt: firstPrompt && truncate(firstPrompt, 220),
+      totalPrompts: promptCount,
       events: withHighlights.map((ev) => ({
         ...ev,
         filePath: ev.filePath ? stripAbsolutePrefix(ev.filePath) || ev.filePath : undefined,

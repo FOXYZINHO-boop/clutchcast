@@ -7,6 +7,11 @@ import {
   type ArenaTelemetry,
   type MascotMood,
 } from '../sprites/index.js';
+import {
+  formatExtraModelsBadge,
+  resolveExactModel,
+  resolveModelsUsed,
+} from '../utils/displayHelpers.js';
 
 interface MascotPortraitCanvasProps {
   mascotId: AgentMascotId;
@@ -107,12 +112,16 @@ export interface FighterCardProps {
   replay: MatchReplay;
   telemetry: ArenaTelemetry;
   streamerMode: boolean;
+  activeModel?: string;
 }
 
-export function FighterCard({ replay, telemetry, streamerMode }: FighterCardProps) {
+export function FighterCard({ replay, telemetry, streamerMode, activeModel }: FighterCardProps) {
   const palette = getMascotPalette(replay.mascotId);
   const effortSpec = getEffortSpec(telemetry.effort);
   const health = Math.max(0, Math.min(100, Math.round(telemetry.health)));
+  const exactModel = activeModel?.trim() || resolveExactModel(replay);
+  const modelsUsed = resolveModelsUsed(replay);
+  const extraModels = formatExtraModelsBadge(modelsUsed);
 
   const isCriticalHealth = health <= 32;
   const isAmberHealth = health > 32 && health <= 65;
@@ -130,11 +139,11 @@ export function FighterCard({ replay, telemetry, streamerMode }: FighterCardProp
       : 'text-[#10B981]';
 
   return (
-    <div className="relative border-b border-[#222B3C] bg-[#0D121D]/95 px-3.5 py-2.5">
+    <div className="fighter-card relative border-b border-[#222B3C] bg-[#0D121D]/95 px-3.5 py-2.5">
       <div className="flex flex-col gap-2.5 sm:flex-row sm:items-center sm:gap-3">
-        <div className="grid min-w-0 flex-1 grid-cols-1 items-center gap-3 sm:grid-cols-12">
+        <div className="fighter-meters grid min-w-0 flex-1 grid-cols-2 items-center gap-2 sm:grid-cols-12 sm:gap-3">
           {/* Left Block: Crisp Pixel Portrait + Clean Model Name + Agent Tag */}
-          <div className="flex min-w-0 items-center gap-2.5 sm:col-span-5">
+          <div className="col-span-2 flex min-w-0 items-center gap-2.5 sm:col-span-5">
             <MascotPortraitCanvas
               mascotId={replay.mascotId}
               size={46}
@@ -142,8 +151,21 @@ export function FighterCard({ replay, telemetry, streamerMode }: FighterCardProp
               className="border border-[#222B3C]"
             />
             <div className="min-w-0">
-              <div className="font-display truncate text-sm font-bold tracking-wider text-[#F8FAFC] uppercase">
-                {replay.cleanModelName}
+              <div className="flex min-w-0 flex-wrap items-center gap-x-1.5 gap-y-0.5">
+                <div
+                  title={exactModel}
+                  className="font-mono-tech line-clamp-2 break-all text-[11px] leading-tight font-bold tracking-wide text-[#F8FAFC] sm:text-sm"
+                >
+                  {exactModel}
+                </div>
+                {extraModels && (
+                  <span
+                    title={extraModels.tooltip}
+                    className="font-mono-tech shrink-0 border border-[#00F0FF]/40 bg-[#00F0FF]/10 px-1 py-0 text-[9px] font-semibold text-[#00F0FF]"
+                  >
+                    {extraModels.label}
+                  </span>
+                )}
               </div>
               <div className="mt-0.5 flex flex-wrap items-center gap-1.5">
                 <span
@@ -261,7 +283,7 @@ export function FighterCard({ replay, telemetry, streamerMode }: FighterCardProp
         {streamerMode && (
           <div
             title="Streamer Mode ON — private paths, URLs, and code are masked"
-            className="inline-flex shrink-0 items-center gap-1 self-end border border-[#00F0FF]/35 bg-[#00F0FF]/10 px-1.5 py-0.5 text-[9px] font-bold tracking-widest text-[#00F0FF] uppercase sm:self-start"
+            className="hidden shrink-0 items-center gap-1 self-end sm:inline-flex border border-[#00F0FF]/35 bg-[#00F0FF]/10 px-1.5 py-0.5 text-[9px] font-bold tracking-widest text-[#00F0FF] uppercase sm:self-start"
           >
             <Lock className="h-2.5 w-2.5" />
             PRIVATE

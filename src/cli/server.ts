@@ -9,6 +9,7 @@ import { DEMO_MATCHES, getDemoMatchById } from '../demos/index.js';
 import { detectAndParse, UnrecognizedLogError } from '../parsers/index.js';
 import { addCustomFolder, removeCustomFolder } from './config.js';
 import { LocalSessionStore, MAX_FILE_SIZE_BYTES, publicMatchId } from './discover.js';
+import { getLiveMatchRevision } from './liveSessions.js';
 
 export interface ServerOptions {
   projectsDir?: string;
@@ -41,9 +42,12 @@ function resolveDefaultWebDistDir(): string {
   return candidateFromSrc;
 }
 
-function isStreamerModeRequested(queryValue: string | undefined): boolean {
-  // Privacy Shield is ON by default unless explicitly disabled via ?streamer=false
-  return queryValue !== 'false';
+function isStreamerModeRequested(
+  streamerParam: string | undefined,
+  rawParam?: string | undefined,
+): boolean {
+  // Prefer the explicit mode. Keep raw=1 for clients that do not send a mode.
+  return streamerParam === undefined ? rawParam !== '1' : streamerParam !== 'false';
 }
 
 function applyPrivacyIfEnabled(replay: MatchReplay, streamerMode: boolean): MatchReplay {
@@ -84,7 +88,7 @@ export function createClutchCastApp(options: ServerOptions = {}): Hono {
     const locals = await store.loadLocalReplays();
     return c.json({
       ok: true,
-      version: '1.0.1',
+      version: '1.1.0',
       mode: locals.length > 0 ? 'local' : 'demo',
       localCount: locals.length,
       demoCount: DEMO_MATCHES.length,
@@ -93,12 +97,16 @@ export function createClutchCastApp(options: ServerOptions = {}): Hono {
   });
 
   app.get('/api/matches', async (c) => {
-    const streamerMode = isStreamerModeRequested(c.req.query('streamer'));
+    const streamerMode = isStreamerModeRequested(c.req.query('streamer'), c.req.query('raw'));
     if (c.req.query('rescan') === 'true') {
       await store.clearCache();
     }
-    const locals = await store.loadLocalReplays();
+    const locals = await store.loadLiveReplays();
     const uploaded = store.getUploadedReplays();
+    const liveRevision = (streamerMode ? 'private-' : 'raw-') + getLiveMatchRevision([...uploaded, ...locals]);
+    if (c.req.query('since') === liveRevision && c.req.query('rescan') !== 'true') {
+      return c.body(null, 204);
+    }
     const allReplays = [...uploaded, ...locals, ...DEMO_MATCHES];
 
     const summaries = allReplays.map((replay) =>
@@ -111,13 +119,14 @@ export function createClutchCastApp(options: ServerOptions = {}): Hono {
       uploadedCount: uploaded.length,
       demoCount: DEMO_MATCHES.length,
       streamerMode,
+      liveRevision,
       matches: summaries,
     });
   });
 
   app.get('/api/matches/:id', async (c) => {
     const id = c.req.param('id');
-    const streamerMode = isStreamerModeRequested(c.req.query('streamer'));
+    const streamerMode = isStreamerModeRequested(c.req.query('streamer'), c.req.query('raw'));
 
     const match = (await store.findReplayById(id)) ?? getDemoMatchById(id);
     if (!match) {

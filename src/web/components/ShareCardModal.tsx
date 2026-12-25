@@ -1,5 +1,5 @@
-import { exportMatchSlug } from '../export/clipExporter.js';
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { exportMatchSlug } from '../export/matchSlug.js';
+import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { Check, Copy, Download, Lock, Share2, ShieldAlert, X } from 'lucide-react';
 import type { MatchReplay, MatchSummary } from '../../core/index.js';
 import type { Battle1v1Verdict } from '../../core/battle1v1.js';
@@ -36,7 +36,11 @@ export function ShareCardModal(props: ShareCardModalProps) {
   const canCopy = useMemo(() => isClipboardImageSupported(), []);
 
   const copiedTimer = useRef<number | undefined>(undefined);
-  useEffect(() => () => window.clearTimeout(copiedTimer.current), []);
+  const exportRef = useRef<AbortController | null>(null);
+  useLayoutEffect(() => () => {
+    exportRef.current?.abort();
+    window.clearTimeout(copiedTimer.current);
+  }, [streamerMode]);
 
   const [busy, setBusy] = useState(false);
   const [copied, setCopied] = useState(false);
@@ -56,7 +60,7 @@ export function ShareCardModal(props: ShareCardModalProps) {
   }, [onClose]);
 
   // Render crisp 1200x675 preview canvas (and re-render once web fonts settle)
-  useEffect(() => {
+  useLayoutEffect(() => {
     let cancelled = false;
     const draw = () => {
       if (cancelled) return;
@@ -90,18 +94,18 @@ export function ShareCardModal(props: ShareCardModalProps) {
     };
   }, [props, streamerMode]);
 
-  const buildBlob = async (): Promise<Blob> => {
+  const buildBlob = (signal: AbortSignal): Promise<Blob> => {
     if (props.mode === 'solo') {
       return generateSoloShareCardBlob({
         match: props.match,
         customTitle: props.customTitle,
         streamerMode,
-      });
+      }, signal);
     }
     return generateBattle1v1ShareCardBlob({
       verdict: props.verdict,
       streamerMode,
-    });
+    }, signal);
   };
 
   const resolveFileName = (): string => {
@@ -115,29 +119,41 @@ export function ShareCardModal(props: ShareCardModalProps) {
   };
 
   const handleDownload = async () => {
+    const controller = new AbortController();
+    exportRef.current = controller;
     setError(null);
     setStatusMessage(null);
     setBusy(true);
     try {
-      const blob = await buildBlob();
+      const blob = await buildBlob(controller.signal);
+      if (controller.signal.aborted) return;
       const fileName = resolveFileName();
       downloadPngBlob(blob, fileName);
       setStatusMessage(`Saved ${fileName} (1200×675 PNG).`);
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Could not download share card.');
+      if (!controller.signal.aborted) {
+        setError(err instanceof Error ? err.message : 'Could not download share card.');
+      }
     } finally {
-      setBusy(false);
+      if (exportRef.current === controller) {
+        exportRef.current = null;
+        setBusy(false);
+      }
     }
   };
 
   const handleCopy = async () => {
     if (!canCopy) return;
+    const controller = new AbortController();
+    exportRef.current = controller;
     setError(null);
     setStatusMessage(null);
     setBusy(true);
     try {
-      const blob = await buildBlob();
+      const blob = await buildBlob(controller.signal);
+      if (controller.signal.aborted) return;
       const ok = await copyPngBlobToClipboard(blob);
+      if (controller.signal.aborted) return;
       if (ok) {
         setCopied(true);
         setStatusMessage('Copied 1200×675 PNG image to clipboard.');
@@ -147,9 +163,14 @@ export function ShareCardModal(props: ShareCardModalProps) {
         setError('Clipboard copy was blocked by the browser. Use Download PNG instead.');
       }
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Could not copy image.');
+      if (!controller.signal.aborted) {
+        setError(err instanceof Error ? err.message : 'Could not copy image.');
+      }
     } finally {
-      setBusy(false);
+      if (exportRef.current === controller) {
+        exportRef.current = null;
+        setBusy(false);
+      }
     }
   };
 

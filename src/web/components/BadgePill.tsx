@@ -17,6 +17,19 @@ export function HighlightBadgePill({ badge }: { badge: HighlightBadgeType }) {
   );
 }
 
+export function OneShotPromptBadge({ compact = false }: { compact?: boolean }) {
+  return (
+    <span
+      title="Solved in a single human prompt"
+      className={`chamfer-sm font-display inline-flex items-center border border-[#00F0FF]/70 bg-[#10B981]/20 font-bold tracking-wider text-[#6EE7B7] uppercase ${
+        compact ? 'px-1.5 py-0 text-[9.5px]' : 'px-2 py-0.5 text-[10.5px]'
+      }`}
+    >
+      1-SHOT
+    </span>
+  );
+}
+
 export function OutcomeBadge({ outcome }: { outcome: MatchOutcome }) {
   const styles: Record<MatchOutcome, string> = {
     VICTORY: 'border-[#10B981] bg-[#10B981]/15 text-[#10B981]',

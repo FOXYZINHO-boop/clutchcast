@@ -2,11 +2,18 @@ import { useEffect, useMemo, useState } from 'react';
 import { ArrowLeftRight, Check, Search, Swords, X, Zap } from 'lucide-react';
 import type { MatchOutcome, MatchSummary } from '../../core/types.js';
 import { formatCompactDuration } from '../../core/pacing.js';
+import {
+  formatExtraModelsBadge,
+  resolveDisplayTitle,
+  resolveExactModel,
+  resolveModelsUsed,
+} from '../utils/displayHelpers.js';
 import { MascotPortraitCanvas } from './FighterCard.js';
 
 export interface Battle1v1SelectorModalProps {
   matches: readonly MatchSummary[];
   customTitles: Record<string, string>;
+  streamerMode?: boolean;
   onStartBattle: (p1Id: string, p2Id: string) => void;
   onClose: () => void;
 }
@@ -50,6 +57,7 @@ function findDemoPair(matches: readonly MatchSummary[]): [string, string] | null
 export function Battle1v1SelectorModal({
   matches,
   customTitles,
+  streamerMode = true,
   onStartBattle,
   onClose,
 }: Battle1v1SelectorModalProps) {
@@ -88,15 +96,16 @@ export function Battle1v1SelectorModal({
     const q = query.trim().toLowerCase();
     if (!q) return matches;
     return matches.filter((m) => {
-      const title = (customTitles[m.id] || m.title).toLowerCase();
+      const title = resolveDisplayTitle(m, streamerMode, customTitles[m.id]).toLowerCase();
       return (
         title.includes(q) ||
+        resolveExactModel(m).toLowerCase().includes(q) ||
         m.cleanModelName.toLowerCase().includes(q) ||
         m.agentLabel.toLowerCase().includes(q) ||
         m.source.toLowerCase().includes(q)
       );
     });
-  }, [matches, customTitles, query]);
+  }, [matches, customTitles, streamerMode, query]);
 
   const p1Match = useMemo(() => matches.find((m) => m.id === p1Id), [matches, p1Id]);
   const p2Match = useMemo(() => matches.find((m) => m.id === p2Id), [matches, p2Id]);
@@ -214,8 +223,11 @@ export function Battle1v1SelectorModal({
                     PLAYER 1 (LEFT)
                   </span>
                   {p1Match && (
-                    <span className="font-mono-tech truncate text-[10px] text-[#E0F2FE]">
-                      {p1Match.cleanModelName}
+                    <span
+                      title={resolveExactModel(p1Match)}
+                      className="font-mono-tech max-w-[180px] truncate text-[10px] text-[#E0F2FE]"
+                    >
+                      {resolveExactModel(p1Match)}
                     </span>
                   )}
                 </div>
@@ -223,7 +235,9 @@ export function Battle1v1SelectorModal({
                   {filteredMatches.map((m) => {
                     const isSelected = m.id === p1Id;
                     const isOther = m.id === p2Id;
-                    const title = customTitles[m.id] || m.title;
+                    const title = resolveDisplayTitle(m, streamerMode, customTitles[m.id]);
+                    const exactModel = resolveExactModel(m);
+                    const extraModels = formatExtraModelsBadge(resolveModelsUsed(m));
                     return (
                       <button
                         key={m.id}
@@ -259,7 +273,20 @@ export function Battle1v1SelectorModal({
                             ) : null}
                           </div>
                           <div className="font-mono-tech mt-1 flex flex-wrap items-center gap-1.5 text-[10px] text-[#8B9BB4]">
-                            <span className="font-semibold text-[#CBD5E1]">{m.cleanModelName}</span>
+                            <span
+                              title={exactModel}
+                              className="max-w-[140px] truncate font-semibold text-[#CBD5E1]"
+                            >
+                              {exactModel}
+                            </span>
+                            {extraModels && (
+                              <span
+                                title={extraModels.tooltip}
+                                className="border border-[#00F0FF]/40 bg-[#00F0FF]/10 px-1 text-[8.5px] text-[#00F0FF]"
+                              >
+                                {extraModels.label}
+                              </span>
+                            )}
                             <span className="border border-[#26324A] bg-[#0B0E14] px-1 py-0.2 text-[9px] uppercase">
                               {m.agentLabel}
                             </span>
@@ -285,8 +312,11 @@ export function Battle1v1SelectorModal({
                     PLAYER 2 (RIGHT)
                   </span>
                   {p2Match && (
-                    <span className="font-mono-tech truncate text-[10px] text-[#D1FAE5]">
-                      {p2Match.cleanModelName}
+                    <span
+                      title={resolveExactModel(p2Match)}
+                      className="font-mono-tech max-w-[180px] truncate text-[10px] text-[#D1FAE5]"
+                    >
+                      {resolveExactModel(p2Match)}
                     </span>
                   )}
                 </div>
@@ -294,7 +324,9 @@ export function Battle1v1SelectorModal({
                   {filteredMatches.map((m) => {
                     const isSelected = m.id === p2Id;
                     const isOther = m.id === p1Id;
-                    const title = customTitles[m.id] || m.title;
+                    const title = resolveDisplayTitle(m, streamerMode, customTitles[m.id]);
+                    const exactModel = resolveExactModel(m);
+                    const extraModels = formatExtraModelsBadge(resolveModelsUsed(m));
                     return (
                       <button
                         key={m.id}
@@ -330,7 +362,20 @@ export function Battle1v1SelectorModal({
                             ) : null}
                           </div>
                           <div className="font-mono-tech mt-1 flex flex-wrap items-center gap-1.5 text-[10px] text-[#8B9BB4]">
-                            <span className="font-semibold text-[#CBD5E1]">{m.cleanModelName}</span>
+                            <span
+                              title={exactModel}
+                              className="max-w-[140px] truncate font-semibold text-[#CBD5E1]"
+                            >
+                              {exactModel}
+                            </span>
+                            {extraModels && (
+                              <span
+                                title={extraModels.tooltip}
+                                className="border border-[#00F0FF]/40 bg-[#00F0FF]/10 px-1 text-[8.5px] text-[#00F0FF]"
+                              >
+                                {extraModels.label}
+                              </span>
+                            )}
                             <span className="border border-[#26324A] bg-[#0B0E14] px-1 py-0.2 text-[9px] uppercase">
                               {m.agentLabel}
                             </span>
@@ -356,14 +401,20 @@ export function Battle1v1SelectorModal({
             <div className="flex min-w-0 items-center gap-2 text-xs">
               {p1Match && p2Match ? (
                 <>
-                  <span className="font-display truncate font-bold text-[#00F0FF] uppercase">
-                    {p1Match.cleanModelName}
+                  <span
+                    title={resolveExactModel(p1Match)}
+                    className="font-mono-tech max-w-[160px] truncate font-bold text-[#00F0FF]"
+                  >
+                    {resolveExactModel(p1Match)}
                   </span>
                   <span className="font-display border border-[#26324A] bg-[#0B0E14] px-1.5 py-0.5 text-[10px] font-bold text-[#F59E0B]">
                     VS
                   </span>
-                  <span className="font-display truncate font-bold text-[#10B981] uppercase">
-                    {p2Match.cleanModelName}
+                  <span
+                    title={resolveExactModel(p2Match)}
+                    className="font-mono-tech max-w-[160px] truncate font-bold text-[#10B981]"
+                  >
+                    {resolveExactModel(p2Match)}
                   </span>
                   <button
                     type="button"

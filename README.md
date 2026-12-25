@@ -23,12 +23,14 @@
 
 AI coding sessions are full of clutch saves, infinite loops, parallel subagent swarms, and dramatic token burns — buried inside thousands of lines of raw `.jsonl` and `.json` logs. **ClutchCast** turns those logs into an instant, watchable 2D tactical broadcast:
 
-- **60 FPS Pixel Art Arena & 6 Mascots:** Procedural Canvas 2D pixel art sprites (zero external image dependencies) for **Claude Code (Clawd)**, **Antigravity / Gemini**, **Codex**, **DeepSeek (Blue Whale)**, **Muse**, and **Cursor**.
-- **22+ Dedicated Animations:** Watch your agent read files with a magnifying glass, hammer out edits, search the web, plug into MCP tools, panic-rollback after errors, overheat with steam, summon parallel **subagent helpers** through glowing portals, and celebrate massive builds with fireworks.
-- **Smart Pacing + `FULL / HIGHLIGHTS`:** Automatically compresses multi-hour idle gaps into watchable 30–120s replays, or toggles to a ~25s highlight reel.
-- **Play X-Ray Inspector:** Click any Action Log line, timeline marker, or highlight badge (`CLUTCH`, `LOOP DETECTED`, `TOKEN BURN`, `ONE-SHOT`) to inspect files changed, agent decisions, and **Before vs. After** recovery plays.
+- **Live Spectator & Compact / PiP Mode:** Auto-watch active local sessions in real time (`LIVE` badge, `FOLLOW LIVE`, configurable audio/desktop alerts) or pop out a `COMPACT` mini-arena with native Document Picture-in-Picture.
+- **Polished 60 FPS Pixel Art Arena & 6 Mascots:** Procedural Canvas 2D pixel art sprites with 3-tone shading, crisp outlines, oval ground contact shadows, and squash & stretch for **Claude Code (Clawd)**, **Antigravity / Gemini**, **Codex**, **DeepSeek (Blue Whale)**, **Muse**, and **Cursor**.
+- **Expanded Tool & Action Sprite Pool:** 7 dedicated tool animations (`read_search`, `edit_create`, `terminal_build`, `test_validation`, `web_mcp`, `reasoning`, `follow_up_prompt`) plus parallel **subagent portals**, panic rollbacks, overheat steam, and massive build fireworks — synced across Solo Replay, `1V1 BATTLE`, and 16:9 / 9:16 exports.
+- **Exact Model IDs & Prompt Autonomy Tracking:** Displays exact model IDs (`modelsUsed`, live model-switch updates, `+N models` badge), human prompt counter (`PROMPT X/Y`), clickable `P1`/`P2`/`P3` timeline markers, `FOLLOW-UP #N` arena banners, and the **`1-SHOT`** victory badge.
+- **Real Conversation Titles (Privacy-Safe):** Extracts real session titles from logs for `STREAMER MODE: OFF` while strictly hiding them (and all user prompt text) whenever `STREAMER MODE: ON`.
+- **Smart Pacing, Search & Quick Navigation:** Compresses multi-hour idle gaps into watchable 30–120s replays (`FULL / HIGHLIGHTS`), with Project/Date filters, `ACTION LOG` search, `E`/`C`/`U`/`P` quick jumps, interactive timeline hover preview, `Play X-Ray Inspector`, and persistent `SETTINGS`.
 - **1v1 Battle Mode:** Pit any two replays head-to-head in a locked `100dvh` split-screen arena with synced timelines, live leader tracking, and an objective `1V1 VERDICT`.
-- **Instant Video & PNG Exports:** Export **16:9** (YouTube/X) and **9:16** (Shorts/Reels/TikTok) video clips with synthetic Web Audio SFX, or download/copy crisp **1200×675 Share Cards PNG** in 1 click.
+- **Instant Video & PNG Exports:** Export **16:9** (YouTube/X) and **9:16** (Shorts/Reels/TikTok) video clips with `Trim In/Out` (`[`/`]`) and synced Web Audio SFX, or download/copy crisp **1200×675 Share Cards PNG** in 1 click.
 - **Career Stats & Installable PWA:** Track your Agent MVP, win rate, total API spend, and clickable Hall of Fame — and install ClutchCast as a standalone desktop app on Windows/macOS/Linux.
 
 ---
@@ -101,6 +103,8 @@ npm run preview
 | :--- | :--- |
 | `Space` | Play / Pause |
 | `ArrowLeft` / `ArrowRight` | Step backward / forward 1 event |
+| `E` / `C` / `U` / `P` | Jump to next Error / Clutch / Highlight / Prompt |
+| `[` / `]` | Set clip export `Trim In` / `Trim Out` |
 | `M` | Mute / Unmute Web Audio SFX |
 | `H` | Toggle `FULL` / `HIGHLIGHTS` mode |
 | `S` | Open / close `POST-MATCH STATS` |

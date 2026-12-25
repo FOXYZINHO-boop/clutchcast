@@ -2,11 +2,8 @@ import { useEffect, useMemo, useRef, useState } from 'react';
 import { ChevronDown, ChevronUp, Info } from 'lucide-react';
 import type { AgentEvent, MatchReplay } from '../../core/types.js';
 import type { ActiveBanner } from '../hooks/usePlayback.js';
-import {
-  computeArenaTelemetry,
-  eventTypeDisplayTone,
-  renderArenaFrame,
-} from '../sprites/index.js';
+import { computeArenaTelemetry, eventTypeDisplayTone, renderArenaFrame } from '../sprites/index.js';
+import { resolveActiveModel } from '../utils/displayHelpers.js';
 import { FighterCard } from './FighterCard.js';
 
 /**
@@ -21,6 +18,7 @@ export interface StageViewportProps {
   activeBanner: ActiveBanner | null;
   shakeKey: number;
   streamerMode: boolean;
+  compact?: boolean;
 }
 
 function bannerStyle(tone: ActiveBanner['tone']): { bg: string; border: string; accent: string } {
@@ -60,6 +58,7 @@ export function StageViewport({
   activeBanner,
   shakeKey,
   streamerMode,
+  compact = false,
 }: StageViewportProps) {
   const [showDetails, setShowDetails] = useState(false);
   const [isShaking, setIsShaking] = useState(false);
@@ -79,8 +78,12 @@ export function StageViewport({
   }, [shakeKey]);
 
   const telemetry = useMemo(
-    () => computeArenaTelemetry(replay, visibleEvents, currentTimeMs),
-    [replay, visibleEvents, currentTimeMs],
+    () => (compact ? null : computeArenaTelemetry(replay, visibleEvents, currentTimeMs)),
+    [compact, replay, visibleEvents, currentTimeMs],
+  );
+  const activeModel = useMemo(
+    () => resolveActiveModel(replay, visibleEvents),
+    [replay, visibleEvents],
   );
 
   const stateRef = useRef({
@@ -94,7 +97,8 @@ export function StageViewport({
   useEffect(() => {
     const canvas = canvasRef.current;
     const container = containerRef.current;
-    if (!canvas || !container) return;
+    const view = canvas?.ownerDocument.defaultView;
+    if (!canvas || !container || !view) return;
 
     const ctx = canvas.getContext('2d');
     if (!ctx) return;
@@ -107,7 +111,7 @@ export function StageViewport({
       const rect = container.getBoundingClientRect();
       width = Math.max(200, Math.floor(rect.width));
       height = Math.max(140, Math.floor(rect.height));
-      const dpr = Math.min(2, window.devicePixelRatio || 1);
+      const dpr = Math.min(2, view.devicePixelRatio || 1);
       canvas.width = Math.floor(width * dpr);
       canvas.height = Math.floor(height * dpr);
       canvas.style.width = `${width}px`;
@@ -117,7 +121,7 @@ export function StageViewport({
     };
 
     resize();
-    const observer = new ResizeObserver(resize);
+    const observer = new view.ResizeObserver(resize);
     observer.observe(container);
 
     const draw = (nowMs: number) => {
@@ -132,16 +136,17 @@ export function StageViewport({
         currentTimeMs: cur.currentTimeMs,
         nowMs,
         streamerMode: cur.streamerMode,
+        compact,
       });
-      rafId = window.requestAnimationFrame(draw);
+      rafId = view.requestAnimationFrame(draw);
     };
 
-    rafId = window.requestAnimationFrame(draw);
+    rafId = view.requestAnimationFrame(draw);
     return () => {
-      window.cancelAnimationFrame(rafId);
+      view.cancelAnimationFrame(rafId);
       observer.disconnect();
     };
-  }, []);
+  }, [compact]);
 
   const accent = activeEvent ? eventTypeDisplayTone(activeEvent.type) : '#00F0FF';
 
@@ -172,34 +177,43 @@ export function StageViewport({
       </header>
 
       {/* Fighter Card at the top of LIVE ARENA */}
-      <div className="shrink-0">
-        <FighterCard replay={replay} telemetry={telemetry} streamerMode={streamerMode} />
-      </div>
+      {telemetry && (
+        <div className="shrink-0">
+          <FighterCard
+            replay={replay}
+            telemetry={telemetry}
+            streamerMode={streamerMode}
+            activeModel={activeModel}
+          />
+        </div>
+      )}
 
       {/* Full-bleed 60 FPS Pixel Art Arena Canvas */}
       <div ref={containerRef} className="relative min-h-0 flex-1 overflow-hidden bg-[#090D16]">
         <canvas ref={canvasRef} className="pixel-canvas absolute inset-0 block h-full w-full" />
 
         {/* Optional Collapsed "Details" Toggle at Bottom-Right Corner (collapsed by default) */}
-        <div className="absolute right-2.5 bottom-2.5 z-10 flex flex-col items-end">
-          <button
-            type="button"
-            onClick={() => setShowDetails((prev) => !prev)}
-            aria-expanded={showDetails}
-            className="chamfer-sm font-display inline-flex items-center gap-1 border border-[#222B3C] bg-[#0B0E14]/90 px-2.5 py-1 text-[10px] font-bold tracking-wider text-[#8B9BB4] uppercase backdrop-blur-xs transition-colors hover:border-[#00F0FF]/60 hover:text-[#F8FAFC]"
-          >
-            <Info className="h-3 w-3 text-[#00F0FF]" />
-            Details
-            {showDetails ? (
-              <ChevronDown className="h-3 w-3" />
-            ) : (
-              <ChevronUp className="h-3 w-3" />
-            )}
-          </button>
-        </div>
+        {!compact && (
+          <div className="absolute right-2.5 bottom-2.5 z-10 flex flex-col items-end">
+            <button
+              type="button"
+              onClick={() => setShowDetails((prev) => !prev)}
+              aria-expanded={showDetails}
+              className="chamfer-sm font-display inline-flex items-center gap-1 border border-[#222B3C] bg-[#0B0E14]/90 px-2.5 py-1 text-[10px] font-bold tracking-wider text-[#8B9BB4] uppercase backdrop-blur-xs transition-colors hover:border-[#00F0FF]/60 hover:text-[#F8FAFC]"
+            >
+              <Info className="h-3 w-3 text-[#00F0FF]" />
+              Details
+              {showDetails ? (
+                <ChevronDown className="h-3 w-3" />
+              ) : (
+                <ChevronUp className="h-3 w-3" />
+              )}
+            </button>
+          </div>
+        )}
 
         {/* Expandable Technical Details Drawer (hidden by default so Arena stays clean) */}
-        {showDetails && activeEvent && (
+        {!compact && showDetails && activeEvent && (
           <div className="absolute right-2.5 bottom-11 left-2.5 z-10 max-h-40 overflow-y-auto border border-[#222B3C] bg-[#0B0E14]/95 p-3 text-[11px] shadow-2xl backdrop-blur-xs">
             <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[#222B3C] pb-1.5">
               <span className="font-display font-bold tracking-wider text-[#00F0FF] uppercase">
@@ -231,7 +245,7 @@ export function StageViewport({
               </div>
             )}
 
-            {activeEvent.detail && (
+            {activeEvent.detail && !(streamerMode && activeEvent.type === 'USER_PROMPT') && (
               <p className="font-mono-tech mt-2 text-[11px] leading-relaxed text-[#8B9BB4]">
                 {activeEvent.detail}
               </p>

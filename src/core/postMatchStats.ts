@@ -49,6 +49,8 @@ export interface PostMatchStats {
   peakEffort: ReasoningEffort;
   totalCostUsd: number;
   totalTokens: number;
+  totalPrompts: number;
+  isOneShotPrompt: boolean;
   mostExpensiveTurn: MostExpensiveTurn | null;
 }
 
@@ -326,6 +328,11 @@ export function computePostMatchStats(replay: MatchReplay): PostMatchStats {
     }
   }
 
+  const promptEventsCount = replay.events.filter((e) => e.type === 'USER_PROMPT').length;
+  const totalPrompts =
+    replay.totalPrompts ?? replay.stats.totalPrompts ?? promptEventsCount;
+  const isOneShotPrompt = replay.outcome === 'VICTORY' && totalPrompts === 1;
+
   return {
     hotspots,
     topTools,
@@ -335,6 +342,8 @@ export function computePostMatchStats(replay: MatchReplay): PostMatchStats {
     peakEffort,
     totalCostUsd: replay.stats.totalCostUsd,
     totalTokens: replay.stats.totalTokens,
+    totalPrompts,
+    isOneShotPrompt,
     mostExpensiveTurn,
   };
 }

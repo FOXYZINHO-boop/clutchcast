@@ -27,11 +27,15 @@ interface ScriptedEvent {
   toolName?: string;
   reasoningEffort?: ReasoningEffort;
   rawError?: string;
+  promptIndex?: number;
+  isFollowUp?: boolean;
+  model?: string;
 }
 
 function buildDemoMatch(config: {
   id: string;
   title: string;
+  conversationTitle: string;
   agent: string;
   model: string;
   projectName: string;
@@ -62,6 +66,9 @@ function buildDemoMatch(config: {
   };
 
   const fileSet = new Set<string>();
+  const modelsSeen = new Set<string>([config.model]);
+  let activeModel = config.model;
+  let totalPrompts = 0;
   const events: AgentEvent[] = [
     {
       id: `${config.id}-start`,
@@ -69,6 +76,7 @@ function buildDemoMatch(config: {
       timestamp: startMs,
       offsetMs: 0,
       turn: 1,
+      model: config.model,
       summary: 'Match started',
       reasoningEffort: 'low',
       cumulativeCostUsd: 0,
@@ -82,10 +90,17 @@ function buildDemoMatch(config: {
     idx += 1;
     stats.turns = Math.max(stats.turns, step.turn);
     if (step.filePath) fileSet.add(step.filePath);
+    if (step.model) {
+      activeModel = step.model;
+      modelsSeen.add(step.model);
+    }
+    if (step.type === 'USER_PROMPT') {
+      totalPrompts += 1;
+    }
 
     let costUsd: number | undefined;
     if (step.tokens) {
-      costUsd = calculateTokenCostUsd(step.tokens, config.model);
+      costUsd = calculateTokenCostUsd(step.tokens, activeModel);
       const stepTokens =
         step.tokens.input +
         step.tokens.output +
@@ -153,10 +168,15 @@ function buildDemoMatch(config: {
       toolName: step.toolName,
       reasoningEffort: step.reasoningEffort,
       rawError: step.rawError,
+      promptIndex: step.promptIndex,
+      isFollowUp: step.isFollowUp,
+      model: activeModel,
     });
   }
 
   stats.filesTouched = fileSet.size;
+  stats.totalPrompts = totalPrompts;
+  stats.followUps = Math.max(0, totalPrompts - 1);
   const lastOffset = events[events.length - 1]?.offsetMs ?? 10_000;
   const durationMs = lastOffset + 2_000;
 
@@ -215,8 +235,10 @@ function buildDemoMatch(config: {
   return {
     id: config.id,
     title: config.title,
+    conversationTitle: config.conversationTitle,
     agent: config.agent,
     model: config.model,
+    modelsUsed: Array.from(modelsSeen),
     mascotId: identity.mascotId,
     agentLabel: identity.agentLabel,
     cleanModelName: identity.cleanModelName,
@@ -229,23 +251,37 @@ function buildDemoMatch(config: {
     highlights,
     stats,
     files: Array.from(fileSet),
+    totalPrompts,
     events,
   };
 }
 
 /**
  * Demo 1: Claude Code CLUTCH comeback — failures, PANIC_DELETE, 2 parallel subagents (EXPLORE + TEST),
- * reasoning effort escalating to max, TOKEN BURN, and finale with BIG_BUILD_WIN + CLUTCH.
+ * mid-session model switch (claude-sonnet-4-5 -> claude-opus-4-1), follow-up prompt, effort escalating to max,
+ * TOKEN BURN, and finale with BIG_BUILD_WIN + CLUTCH.
  */
 const DEMO_CLAUDE_CLUTCH = buildDemoMatch({
   id: 'demo-claude-clutch',
   title: 'Distributed Lock Race Condition — 1v4 Clutch Recovery',
+  conversationTitle: 'Fix distributed lock race condition in worker pool',
   agent: 'Claude Code',
-  model: 'claude-sonnet-4-20250514',
+  model: 'claude-sonnet-4-5',
   projectName: 'queue-engine',
   startedAt: '2026-12-22T22:08:00.000Z',
   outcome: 'VICTORY',
   script: [
+    {
+      offsetMs: 400,
+      turn: 1,
+      type: 'USER_PROMPT',
+      promptIndex: 1,
+      isFollowUp: false,
+      summary: 'Prompt #1',
+      detail: 'Fix the distributed lock race condition under concurrent workers.',
+      reasoningEffort: 'low',
+      severity: 'info',
+    },
     {
       offsetMs: 1_100,
       turn: 1,
@@ -343,6 +379,18 @@ const DEMO_CLAUDE_CLUTCH = buildDemoMatch({
       detail: 'Rolled back the broken lease-renewal patch after back-to-back test failures.',
       reasoningEffort: 'high',
       severity: 'warning',
+    },
+    {
+      offsetMs: 13_400,
+      turn: 4,
+      type: 'USER_PROMPT',
+      promptIndex: 2,
+      isFollowUp: true,
+      model: 'claude-opus-4-1',
+      summary: 'Follow-up #2',
+      detail: 'Switch to atomic fencing tokens and isolate the clock-skew chaos seed.',
+      reasoningEffort: 'medium',
+      severity: 'info',
     },
     {
       offsetMs: 14_100,
@@ -496,12 +544,24 @@ const DEMO_CLAUDE_CLUTCH = buildDemoMatch({
 const DEMO_ANTIGRAVITY_ONESHOT = buildDemoMatch({
   id: 'demo-antigravity-oneshot',
   title: 'Edge Rate Limiter — Clean One-Shot Delivery',
+  conversationTitle: 'Add sliding-window rate limiter to edge gateway',
   agent: 'Antigravity',
   model: 'gemini-2.5-pro',
   projectName: 'edge-gateway',
   startedAt: '2026-12-20T14:15:00.000Z',
   outcome: 'VICTORY',
   script: [
+    {
+      offsetMs: 400,
+      turn: 1,
+      type: 'USER_PROMPT',
+      promptIndex: 1,
+      isFollowUp: false,
+      summary: 'Prompt #1',
+      detail: 'Add a sliding-window rate limiter middleware to the v1 gateway router with tests.',
+      reasoningEffort: 'low',
+      severity: 'info',
+    },
     {
       offsetMs: 1_000,
       turn: 1,
@@ -645,12 +705,24 @@ const DEMO_ANTIGRAVITY_ONESHOT = buildDemoMatch({
 const DEMO_DEEPSEEK_OVERHEAT = buildDemoMatch({
   id: 'demo-deepseek-overheat',
   title: 'Circular Bundler Graph — Overheat & Loop Escape',
+  conversationTitle: 'Break circular import loop in bundler core',
   agent: 'DeepSeek',
   model: 'deepseek-r1',
   projectName: 'bundler-core',
   startedAt: '2026-12-21T19:42:00.000Z',
   outcome: 'VICTORY',
   script: [
+    {
+      offsetMs: 400,
+      turn: 1,
+      type: 'USER_PROMPT',
+      promptIndex: 1,
+      isFollowUp: false,
+      summary: 'Prompt #1',
+      detail: 'Fix the circular dependency error blocking the production build.',
+      reasoningEffort: 'low',
+      severity: 'info',
+    },
     {
       offsetMs: 1_000,
       turn: 1,
@@ -763,6 +835,17 @@ const DEMO_DEEPSEEK_OVERHEAT = buildDemoMatch({
       severity: 'warning',
     },
     {
+      offsetMs: 15_900,
+      turn: 5,
+      type: 'USER_PROMPT',
+      promptIndex: 2,
+      isFollowUp: true,
+      summary: 'Follow-up #2',
+      detail: 'Stop tweaking bundler config and extract the shared types instead.',
+      reasoningEffort: 'medium',
+      severity: 'info',
+    },
+    {
       offsetMs: 16_800,
       turn: 5,
       type: 'THINKING',
@@ -843,12 +926,24 @@ const DEMO_DEEPSEEK_OVERHEAT = buildDemoMatch({
 const DEMO_CODEX_SPEEDRUN = buildDemoMatch({
   id: 'demo-codex-speedrun',
   title: 'Checkout Webhooks — Multi-File Speedrun',
+  conversationTitle: 'Implement checkout webhook signature verification',
   agent: 'Codex',
-  model: 'codex-1',
+  model: 'gpt-5-codex',
   projectName: 'commerce-api',
   startedAt: '2026-12-22T11:20:00.000Z',
   outcome: 'VICTORY',
   script: [
+    {
+      offsetMs: 350,
+      turn: 1,
+      type: 'USER_PROMPT',
+      promptIndex: 1,
+      isFollowUp: false,
+      summary: 'Prompt #1',
+      detail: 'Add HMAC signature verification and idempotency protection for checkout webhooks.',
+      reasoningEffort: 'low',
+      severity: 'info',
+    },
     {
       offsetMs: 900,
       turn: 1,
@@ -1007,12 +1102,24 @@ const DEMO_CODEX_SPEEDRUN = buildDemoMatch({
 const DEMO_MUSE_CREATIVE = buildDemoMatch({
   id: 'demo-muse-creative',
   title: 'Interactive Shader Canvas — Panic Scare & Clean Recovery',
+  conversationTitle: 'Build WebGL aurora shader pass with fallback',
   agent: 'Muse',
   model: 'muse-1',
   projectName: 'studio-canvas',
   startedAt: '2026-12-23T09:30:00.000Z',
   outcome: 'VICTORY',
   script: [
+    {
+      offsetMs: 400,
+      turn: 1,
+      type: 'USER_PROMPT',
+      promptIndex: 1,
+      isFollowUp: false,
+      summary: 'Prompt #1',
+      detail: 'Create an interactive aurora shader pass using the studio neon palette.',
+      reasoningEffort: 'low',
+      severity: 'info',
+    },
     {
       offsetMs: 1_000,
       turn: 1,
@@ -1112,6 +1219,17 @@ const DEMO_MUSE_CREATIVE = buildDemoMatch({
       },
       reasoningEffort: 'high',
       severity: 'warning',
+    },
+    {
+      offsetMs: 13_800,
+      turn: 4,
+      type: 'USER_PROMPT',
+      promptIndex: 2,
+      isFollowUp: true,
+      summary: 'Follow-up #2',
+      detail: 'Make sure the shader compiles cleanly on WebGL1 fallback devices too.',
+      reasoningEffort: 'medium',
+      severity: 'info',
     },
     {
       offsetMs: 14_800,

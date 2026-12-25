@@ -6,7 +6,6 @@ import {
   type MatchSummary,
 } from '../../core/index.js';
 import { DEMO_MATCHES, getDemoMatchById } from '../../demos/index.js';
-import { detectAndParse } from '../../parsers/index.js';
 
 export interface MatchListPayload {
   mode: 'local' | 'demo';
@@ -14,6 +13,7 @@ export interface MatchListPayload {
   demoCount: number;
   matches: MatchSummary[];
   serverAvailable?: boolean;
+  liveRevision?: string;
 }
 
 export interface FolderEntry {
@@ -99,6 +99,9 @@ export async function fetchMatchList(
       const params = new URLSearchParams({
         streamer: streamerMode ? 'true' : 'false',
       });
+      if (!streamerMode) {
+        params.set('raw', '1');
+      }
       if (options?.rescan) {
         params.set('rescan', 'true');
       }
@@ -127,6 +130,21 @@ export async function fetchMatchList(
   };
 }
 
+export async function pollMatchList(
+  streamerMode: boolean,
+  since: string | undefined,
+  signal: AbortSignal,
+): Promise<MatchListPayload | null> {
+  if (STATIC_DEMO_BUILD) return null;
+  const params = new URLSearchParams({ streamer: String(streamerMode) });
+  if (!streamerMode) params.set('raw', '1');
+  if (since) params.set('since', since);
+  const res = await fetch(`/api/matches?${params}`, { cache: 'no-store', signal });
+  if (res.status === 204) return null;
+  if (!res.ok) throw new Error('Live updates are unavailable.');
+  return (await res.json()) as MatchListPayload;
+}
+
 export async function fetchMatchReplay(
   id: string,
   streamerMode: boolean,
@@ -140,10 +158,14 @@ export async function fetchMatchReplay(
   const hasServer = await checkServerAvailable();
   if (hasServer) {
     try {
-      const res = await fetch(
-        `/api/matches/${encodeURIComponent(id)}?streamer=${streamerMode ? 'true' : 'false'}`,
-        { cache: 'no-store', signal },
-      );
+      const params = new URLSearchParams({
+        streamer: streamerMode ? 'true' : 'false',
+      });
+      if (!streamerMode) params.set('raw', '1');
+      const res = await fetch(`/api/matches/${encodeURIComponent(id)}?${params.toString()}`, {
+        cache: 'no-store',
+        signal,
+      });
       if (res.ok) {
         return (await res.json()) as MatchReplay;
       }
@@ -171,7 +193,11 @@ export async function uploadJsonlLog(
   if (hasServer) {
     let res: Response | null = null;
     try {
-      res = await fetch(`/api/upload?streamer=${streamerMode ? 'true' : 'false'}`, {
+      const params = new URLSearchParams({
+        streamer: streamerMode ? 'true' : 'false',
+      });
+      if (!streamerMode) params.set('raw', '1');
+      res = await fetch(`/api/upload?${params.toString()}`, {
         method: 'POST',
         cache: 'no-store',
         headers: { 'Content-Type': 'application/json' },
@@ -199,6 +225,7 @@ export async function uploadJsonlLog(
   }
 
   // 100% browser-side auto-detection & parsing for static Web Demo deployments
+  const { detectAndParse } = await import('../../parsers/index.js');
   const parsed = detectAndParse(rawContent, {
     id: 'upload-' + crypto.randomUUID(),
     fileName,

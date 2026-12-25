@@ -49,6 +49,7 @@ const HIGH_IMPACT_TYPES = new Set<AgentEventType>([
   'SUBAGENT_SPAWN',
   'SUBAGENT_RETURN',
   'BIG_BUILD_WIN',
+  'USER_PROMPT',
   'SESSION_END',
   'HIGHLIGHT',
 ]);
@@ -98,7 +99,7 @@ function selectHighlightEvents(sortedEvents: AgentEvent[]): AgentEvent[] {
     const ev = sortedEvents[i];
     if (!ev) continue;
     if (HIGH_IMPACT_TYPES.has(ev.type)) {
-      if (ev.type !== 'SESSION_END') {
+      if (ev.type !== 'SESSION_END' && ev.type !== 'USER_PROMPT') {
         hasDramaticMoment = true;
       }
       keptIndices.add(i);

@@ -1,3 +1,4 @@
+import { getSafeCommandLabel, TEST_VALIDATION_RE } from '../../core/privacy.js';
 import type {
   AgentEvent,
   AgentEventType,
@@ -5,16 +6,99 @@ import type {
   MatchReplay,
   ReasoningEffort,
 } from '../../core/types.js';
-import { drawMascotSprite, getMascotPalette } from './mascots.js';
+import { drawMascotGroundShadow, drawMascotSprite, getMascotPalette } from './mascots.js';
 import type {
   ArenaMascotState,
   ArenaSubagentState,
   ArenaTelemetry,
+  ArenaToolSpriteKind,
   MascotEyeExpression,
   MascotMood,
   MascotPose,
   RenderArenaFrameParams,
 } from './types.js';
+
+const WEB_MCP_TOOL_RE =
+  /^(mcp__|mcp_)|\b(web_?search|web_?fetch|google_web_search|fetch_?url|search_web|fetch)\b/i;
+const READ_SEARCH_TOOL_RE =
+  /\b(read|read_file|view_file|grep|grep_search|glob|find_by_name|search|find|ripgrep|rg|list_dir|ls|cat)\b/i;
+const EDIT_CREATE_TOOL_RE =
+  /\b(edit|write|write_file|write_to_file|apply_?patch|replace|multi_replace|create_file|insert)\b/i;
+const TERMINAL_BUILD_TOOL_RE =
+  /\b(bash|shell|terminal|command|exec|run_command|run_shell|local_shell|build)\b/i;
+
+/**
+ * Pure deterministic tool/action -> Arena sprite category mapper.
+ * Keeps solo Replay, 1v1 Battle, and 16:9 / 9:16 video exports visually consistent
+ * and directly unit-testable across all supported coding agents.
+ */
+export function resolveToolSpriteCategory(
+  event:
+    | (Pick<AgentEvent, 'type'> &
+        Partial<
+          Pick<
+            AgentEvent,
+            'toolName' | 'command' | 'summary' | 'highlight' | 'isFollowUp' | 'promptIndex'
+          >
+        >)
+    | undefined
+    | null,
+): ArenaToolSpriteKind {
+  if (!event) return 'idle';
+
+  switch (event.type) {
+    case 'USER_PROMPT':
+      return 'follow_up_prompt';
+    case 'SUBAGENT_SPAWN':
+    case 'SUBAGENT_WORK':
+    case 'SUBAGENT_RETURN':
+      return 'subagent';
+    case 'PANIC_DELETE':
+      return 'panic_delete';
+    case 'OVERHEAT':
+      return 'overheat';
+    case 'FILE_DELETE':
+      return 'delete';
+    case 'THINKING':
+      return 'reasoning';
+    case 'TEST_PASS':
+    case 'TEST_FAIL':
+    case 'BIG_BUILD_WIN':
+    case 'ERROR':
+      return 'test_validation';
+    case 'MCP_CALL':
+    case 'WEB_SEARCH':
+      return 'web_mcp';
+    case 'FILE_EDIT':
+    case 'FILE_CREATE':
+      return 'edit_create';
+    case 'FILE_READ':
+      return 'read_search';
+    case 'COMMAND_RUN': {
+      const commandLabel = getSafeCommandLabel({ ...event, summary: event.summary ?? '' });
+      if (commandLabel === 'Test command') return 'test_validation';
+      if (commandLabel === 'Search command') return 'read_search';
+      return 'terminal_build';
+    }
+    case 'HIGHLIGHT':
+      return 'highlight';
+    case 'SESSION_END':
+      return 'celebrate';
+    case 'SESSION_START':
+    case 'TOKEN_UPDATE':
+    default: {
+      const tool = event.toolName ?? '';
+      if (!tool) return 'idle';
+      if (WEB_MCP_TOOL_RE.test(tool)) return 'web_mcp';
+      if (TEST_VALIDATION_RE.test(tool)) return 'test_validation';
+      if (EDIT_CREATE_TOOL_RE.test(tool)) return 'edit_create';
+      if (READ_SEARCH_TOOL_RE.test(tool)) return 'read_search';
+      if (TERMINAL_BUILD_TOOL_RE.test(tool)) return 'terminal_build';
+      if (/think|reason/i.test(tool)) return 'reasoning';
+      return 'idle';
+    }
+  }
+}
 
 const SAFE_ROLE_TAGS = ['SEARCH', 'EXPLORE', 'TEST', 'CODE', 'BUILD', 'DEBUG', 'REVIEW', 'PLAN'];
 
@@ -108,6 +192,8 @@ function stateFromEvent(ev: AgentEvent, replay: MatchReplay): ArenaMascotState {
   switch (ev.type) {
     case 'SESSION_START':
       return 'SESSION_START';
+    case 'USER_PROMPT':
+      return 'USER_PROMPT';
     case 'FILE_READ':
       return 'FILE_READ';
     case 'THINKING':
@@ -150,10 +236,18 @@ function stateFromEvent(ev: AgentEvent, replay: MatchReplay): ArenaMascotState {
   }
 }
 
-function speechForState(state: ArenaMascotState): string | undefined {
+function speechForState(
+  state: ArenaMascotState,
+  ev?: AgentEvent,
+  toolCategory?: ArenaToolSpriteKind,
+): string | undefined {
   switch (state) {
     case 'SESSION_START':
       return 'Ready!';
+    case 'USER_PROMPT': {
+      const isFollowUp = Boolean(ev?.isFollowUp || (ev?.promptIndex ?? 0) >= 2);
+      return isFollowUp ? 'New order!' : 'Ready!';
+    }
     case 'FILE_READ':
       return 'Checking...';
     case 'THINKING':
@@ -170,7 +264,7 @@ function speechForState(state: ArenaMascotState): string | undefined {
     case 'WEB_SEARCH':
       return 'Searching web...';
     case 'COMMAND_RUN':
-      return 'Testing...';
+      return toolCategory === 'test_validation' ? 'Testing...' : 'Running...';
     case 'TEST_PASS':
       return 'Nice!';
     case 'BIG_BUILD_WIN':
@@ -212,6 +306,7 @@ function moodForState(state: ArenaMascotState, health: number): MascotMood {
       return 'victory';
     case 'TEST_PASS':
     case 'SESSION_START':
+    case 'USER_PROMPT':
       return 'happy';
     case 'ONE_SHOT':
       return 'cool';
@@ -550,9 +645,17 @@ export function computeArenaTelemetry(
       } else if (mascotState === 'OVERHEAT') {
         bannerText = 'OVERHEATING!';
         bannerTone = 'crimson';
+      } else if (mascotState === 'USER_PROMPT') {
+        const promptNum = latestVisualEvent.promptIndex ?? (latestVisualEvent.isFollowUp ? 2 : 1);
+        if (latestVisualEvent.isFollowUp || promptNum >= 2) {
+          bannerText = `FOLLOW-UP #${promptNum}`;
+          bannerTone = 'cyan';
+        }
       }
     }
   }
+
+  const toolCategory = resolveToolSpriteCategory(latestVisualEvent);
 
   return {
     effort,
@@ -560,7 +663,8 @@ export function computeArenaTelemetry(
     activeSubagents,
     activeFilePath,
     mascotState,
-    speechBubble: speechForState(mascotState),
+    toolCategory,
+    speechBubble: speechForState(mascotState, latestVisualEvent, toolCategory),
     mood: moodForState(mascotState, health),
     toolBadge: latestVisualEvent?.toolName,
     diffAdded: latestVisualEvent?.diff?.added,
@@ -1158,6 +1262,7 @@ function ambientColorForState(state: ArenaMascotState, mascotGlow: string): stri
     case 'WEB_SEARCH':
     case 'FILE_READ':
     case 'SESSION_START':
+    case 'USER_PROMPT':
     case 'ONE_SHOT':
       return '#00F0FF';
     case 'MCP_CALL':
@@ -1190,6 +1295,7 @@ function poseForArenaState(
     case 'BIG_BUILD_WIN':
     case 'CLUTCH':
     case 'SESSION_END_VICTORY':
+    case 'USER_PROMPT':
       return { pose: 'celebrate', eyeOverride: 'happy' };
     case 'TEST_FAIL':
     case 'ERROR':
@@ -1384,6 +1490,7 @@ export function renderArenaFrame({
       stState === 'CLUTCH' ||
       stState === 'ONE_SHOT' ||
       stState === 'SESSION_START' ||
+      stState === 'USER_PROMPT' ||
       stState === 'SESSION_END_VICTORY' ||
       stState === 'SESSION_END_DEFEAT' ||
       stState === 'OVERHEAT' ||
@@ -1478,10 +1585,31 @@ export function renderArenaFrame({
       squashX = 1.2;
       squashY = 0.8;
     }
+  } else if (mascotState === 'USER_PROMPT') {
+    // Crisp alert pop with lively squash-and-stretch on receiving a new command packet
+    const popT = clamp(eventAgeMs / 520, 0, 1);
+    if (popT < 0.25) {
+      squashX = 1.16;
+      squashY = 0.84;
+    } else if (popT < 0.72) {
+      const arc = (popT - 0.25) / 0.47;
+      hopOffset = Math.sin(arc * Math.PI) * (6.5 * px);
+      squashX = 0.92;
+      squashY = 1.1;
+    } else {
+      squashX = 1.08;
+      squashY = 0.92;
+    }
   } else if (mascotState === 'SESSION_END_VICTORY') {
     hopOffset = Math.abs(Math.sin(animClockMs * 0.006)) * (4 * px);
   } else {
     hopOffset += floatBob;
+    // Subtle smooth idle breathing squash & stretch when grounded & calm
+    if (!isGliding && (mascotState === 'IDLE' || mascotState === 'FILE_READ')) {
+      const breath = Math.sin(animClockMs * 0.0045);
+      squashX = 1 + breath * 0.03;
+      squashY = 1 - breath * 0.03;
+    }
   }
 
   const maxSafeHop = Math.max(8, my - (compact ? 64 : 84) - 9 * px);
@@ -1543,34 +1671,47 @@ export function renderArenaFrame({
     drawPixelRect(ctx, portalX - 3 * px, portalY, 6 * px, px, '#F8FAFC');
   }
 
-  // 4-Tier Effort Aura behind Mascot during THINKING (and subtle glow when effort is high/max)
+  // 4-Tier Effort Aura behind Mascot during THINKING (speed & intensity scale visibly with effort)
   if (mascotState === 'THINKING' || effort === 'high' || effort === 'max') {
     const auraRadius = 10 * px;
     ctx.save();
     if (effort === 'low') {
-      ctx.globalAlpha = 0.2 + Math.sin(animClockMs * 0.005) * 0.06;
+      ctx.globalAlpha = 0.18 + Math.sin(animClockMs * 0.004) * 0.05;
       drawPixelRect(ctx, drawX - auraRadius, drawY - auraRadius, auraRadius * 2, auraRadius * 2, '#38BDF8');
+      ctx.globalAlpha = 0.85;
+      drawPixelGear(ctx, drawX - 9.5 * px, drawY - 5 * px, 2.3 * px, animClockMs * 0.0022, px * 0.45, '#38BDF8');
     } else if (effort === 'medium') {
-      drawPixelGear(ctx, drawX - 10 * px, drawY - 6 * px, 3 * px, animClockMs * 0.004, px * 0.55, '#34D399');
-      drawPixelGear(ctx, drawX + 10 * px, drawY - 4 * px, 2.4 * px, -animClockMs * 0.005, px * 0.5, '#38BDF8');
+      ctx.globalAlpha = 0.14 + Math.sin(animClockMs * 0.006) * 0.04;
+      drawPixelRect(ctx, drawX - auraRadius, drawY - auraRadius, auraRadius * 2, auraRadius * 2, '#10B981');
+      ctx.globalAlpha = 0.92;
+      drawPixelGear(ctx, drawX - 10 * px, drawY - 6 * px, 3 * px, animClockMs * 0.0048, px * 0.55, '#34D399');
+      drawPixelGear(ctx, drawX + 10 * px, drawY - 4 * px, 2.4 * px, -animClockMs * 0.0058, px * 0.5, '#38BDF8');
     } else if (effort === 'high') {
-      // Orbiting gears + crackling amber electric sparks
+      ctx.globalAlpha = 0.18 + Math.sin(animClockMs * 0.011) * 0.06;
+      drawPixelRect(ctx, drawX - auraRadius, drawY - auraRadius, auraRadius * 2, auraRadius * 2, '#F59E0B');
+      ctx.globalAlpha = 0.95;
+      // Fast-spinning gears + crackling amber electric sparks
       if (mascotState === 'THINKING') {
-        drawPixelGear(ctx, drawX - 11 * px, drawY - 6 * px, 3 * px, animClockMs * 0.006, px * 0.55, '#F59E0B');
+        drawPixelGear(ctx, drawX - 11 * px, drawY - 6 * px, 3.2 * px, animClockMs * 0.0085, px * 0.55, '#F59E0B');
+        drawPixelGear(ctx, drawX + 10.5 * px, drawY - 3 * px, 2.5 * px, -animClockMs * 0.0095, px * 0.5, '#FDE047');
       }
       for (let i = 0; i < 6; i += 1) {
-        const a = animClockMs * 0.008 + (i * Math.PI) / 3;
+        const a = animClockMs * 0.009 + (i * Math.PI) / 3;
         const sx = drawX + Math.cos(a) * (10.5 * px);
         const sy = drawY + Math.sin(a) * (9 * px);
         drawPixelRect(ctx, sx, sy, px, px, i % 2 === 0 ? '#FBBF24' : '#FEF3C7');
       }
     } else if (effort === 'max') {
-      // Intense pulsing crimson/magenta electric aura + blazing lightning sparks
+      // Rapid twin crimson/gold gears + intense pulsing electric aura + blazing sparks
       ctx.globalAlpha = 0.24 + Math.sin(animClockMs * 0.02) * 0.1;
       drawPixelRect(ctx, drawX - 11 * px, drawY - 10 * px, 22 * px, 20 * px, '#F43F5E');
-      ctx.globalAlpha = 0.9;
+      ctx.globalAlpha = 0.95;
+      if (mascotState === 'THINKING') {
+        drawPixelGear(ctx, drawX - 11.5 * px, drawY - 6 * px, 3.4 * px, animClockMs * 0.014, px * 0.58, '#FF3B5C');
+        drawPixelGear(ctx, drawX + 11 * px, drawY - 4 * px, 2.8 * px, -animClockMs * 0.016, px * 0.52, '#FDE047');
+      }
       for (let i = 0; i < 8; i += 1) {
-        const a = animClockMs * 0.013 + (i * Math.PI) / 4;
+        const a = animClockMs * 0.014 + (i * Math.PI) / 4;
         const r = (9.5 + (i % 2) * 2.5) * px;
         const sx = drawX + Math.cos(a) * r;
         const sy = drawY + Math.sin(a) * (r * 0.85);
@@ -1592,10 +1733,8 @@ export function renderArenaFrame({
     }
   }
 
-  // Ground shadow directly beneath mascot (shrinks gracefully as mascot jumps higher)
-  const shadowScale = clamp(1 - hopOffset / (26 * px), 0.45, 1);
-  const shadowW = Math.round(12 * px * shadowScale);
-  drawPixelRect(ctx, drawX - shadowW / 2, my + 7 * px, shadowW, Math.max(3, px), 'rgba(2, 6, 14, 0.72)');
+  // Crisp oval pixel-stepped ground contact shadow tracking jump & floating elevation
+  drawMascotGroundShadow(ctx, drawX, my + 7.5 * px, px, clampedHop, palette.floats);
 
   // 5. Draw Main Pixel Art Mascot!
   const { pose, eyeOverride } = poseForArenaState(mascotState, animClockMs);
@@ -1733,15 +1872,8 @@ export function renderArenaFrame({
       }
       ctx.restore();
 
-      // Ground shadow under mini-subagent
-      drawPixelRect(
-        ctx,
-        subX - 6 * subScale,
-        subY + 7 * subScale,
-        12 * subScale,
-        Math.max(2, subScale),
-        'rgba(2, 6, 14, 0.72)',
-      );
+      // Oval pixel ground contact shadow under mini-subagent
+      drawMascotGroundShadow(ctx, subX, subY + 7.5 * subScale, subScale, 0, palette.floats);
 
       // Palette-matched mini subagent sprite
       const subFrame = Math.floor(animClockMs / 165) + idx;
@@ -1786,30 +1918,95 @@ export function renderArenaFrame({
     });
   }
 
-  // 6. Foreground State-Specific Pixel Props & Particles
-  if (mascotState === 'FILE_READ') {
-    // Crisp pixel magnifying glass held beside mascot
-    const gx = drawX + facing * (9 * px);
+  // 6. Foreground Tool/Action Sprite Pool & State-Specific Pixel Props
+  const toolCategory = telemetry.toolCategory ?? resolveToolSpriteCategory(latestEv);
+
+  if (mascotState === 'USER_PROMPT') {
+    // Glowing signal/command packet dropping in from top of Arena + reception burst + alert `!`
+    const dropT = clamp(eventAgeMs / 360, 0, 1);
+    const packetStartY = compact ? 16 : 24;
+    const packetEndY = drawY - 10 * px;
+    const packetY = Math.round(packetStartY + (packetEndY - packetStartY) * easeOutCubic(dropT));
+
+    if (dropT < 1) {
+      // Vertical descending signal beam
+      ctx.save();
+      ctx.globalAlpha = 0.45 * (1 - dropT * 0.4);
+      drawPixelRect(ctx, drawX - px, packetStartY, 2 * px, Math.max(4, packetY - packetStartY), '#00F0FF');
+      ctx.restore();
+      // Glowing pixel command packet
+      drawPixelRect(ctx, drawX - 2.5 * px, packetY - 2 * px, 5 * px, 4 * px, '#00F0FF');
+      drawPixelRect(ctx, drawX - 1.5 * px, packetY - px, 3 * px, 2 * px, '#F8FAFC');
+    } else if (eventAgeMs < 1100) {
+      // Crisp reception spark burst + golden alert `!` glint
+      const burstP = clamp((eventAgeMs - 360) / 600, 0, 1);
+      for (let i = 0; i < 6; i += 1) {
+        const a = (i / 6) * Math.PI * 2;
+        const sx = drawX + Math.cos(a) * (4 * px + burstP * 9 * px);
+        const sy = drawY - 4 * px + Math.sin(a) * (3 * px + burstP * 7 * px);
+        ctx.save();
+        ctx.globalAlpha = clamp(1 - burstP, 0, 1);
+        drawPixelRect(ctx, sx, sy, px, px, i % 2 === 0 ? '#00F0FF' : '#FBBF24');
+        ctx.restore();
+      }
+      // Crisp pixel `!` badge beside head
+      const ex = drawX + 9 * px;
+      const ey = drawY - 9 * px;
+      drawPixelRect(ctx, ex, ey, px * 1.4, 3.6 * px, '#FBBF24');
+      drawPixelRect(ctx, ex, ey + 4.4 * px, px * 1.4, 1.3 * px, '#FEF08A');
+    }
+  } else if (mascotState === 'FILE_READ' || toolCategory === 'read_search') {
+    // Pixel magnifying glass + cyan scanner visor + sweeping ground radar beam
+    const gx = Math.round(clamp(drawX + facing * (9.5 * px), 22, width - 22));
     const gy = drawY - 1 * px + Math.round(Math.sin(animClockMs * 0.01) * px);
-    drawPixelRect(ctx, gx - 2 * px, gy - 2 * px, 4 * px, 4 * px, '#00F0FF');
-    drawPixelRect(ctx, gx - px, gy - px, 2 * px, 2 * px, '#0C1428');
-    drawPixelRect(ctx, gx + px, gy + px, 2 * px, 2 * px, '#94A3B8');
+    // Sweeping ground radar beam cone from lens toward arena floor
+    const sweep = Math.sin(animClockMs * 0.007) * (6 * px);
+    ctx.save();
+    ctx.globalAlpha = 0.22;
+    ctx.fillStyle = '#00F0FF';
+    ctx.beginPath();
+    ctx.moveTo(gx, gy + px);
+    ctx.lineTo(gx + facing * (11 * px) + sweep - 4 * px, my + 7 * px);
+    ctx.lineTo(gx + facing * (11 * px) + sweep + 4 * px, my + 7 * px);
+    ctx.closePath();
+    ctx.fill();
+    ctx.globalAlpha = 0.85;
+    drawPixelRect(ctx, gx + facing * (11 * px) + sweep - 3 * px, my + 6.5 * px, 6 * px, px, '#00F0FF');
+    ctx.restore();
+
+    // Crisp pixel magnifying glass
+    drawPixelRect(ctx, gx - 2.5 * px, gy - 2.5 * px, 5 * px, 5 * px, '#00F0FF');
+    drawPixelRect(ctx, gx - 1.5 * px, gy - 1.5 * px, 3 * px, 3 * px, '#0C1428');
+    drawPixelRect(ctx, gx - px, gy - px, px, px, '#E0F2FE');
+    drawPixelRect(ctx, gx + 1.5 * px, gy + 1.5 * px, 2 * px, 2 * px, '#94A3B8');
   } else if (mascotState === 'THINKING') {
-    // Pixel thought cloud floating above shoulder
-    const cx = drawX + 10 * px;
+    // Pixel thought cloud floating above shoulder with gear speed matching reasoningEffort
+    const cx = Math.round(clamp(drawX + 10 * px, 30, width - 30));
     const cy = drawY - 10 * px + Math.round(Math.sin(animClockMs * 0.006) * 2);
+    const gearSpeed =
+      effort === 'max' ? 0.015 : effort === 'high' ? 0.01 : effort === 'medium' ? 0.0065 : 0.003;
+    const gearColor =
+      effort === 'max' ? '#FF3B5C' : effort === 'high' ? '#F59E0B' : effort === 'medium' ? '#10B981' : '#38BDF8';
     drawPixelRect(ctx, drawX + 6 * px, drawY - 6 * px, px, px, '#CBD5E1');
     drawPixelRect(ctx, drawX + 8 * px, drawY - 8 * px, px * 1.4, px * 1.4, '#E2E8F0');
     drawPixelRect(ctx, cx - 3 * px, cy - 2 * px, 8 * px, 4 * px, '#F8FAFC');
     drawPixelRect(ctx, cx - 2 * px, cy - 3 * px, 6 * px, 6 * px, '#F8FAFC');
-    drawPixelGear(ctx, cx + px, cy, 1.8 * px, animClockMs * 0.007, px * 0.45, '#6366F1');
+    drawPixelGear(ctx, cx + px, cy, 1.8 * px, animClockMs * gearSpeed, px * 0.45, gearColor);
   } else if (mascotState === 'FILE_EDIT' || mascotState === 'FILE_CREATE') {
-    // Green pixel coding sparks + floating arcade +38 / -14 diff numbers
-    for (let i = 0; i < 6; i += 1) {
-      const p = ((animClockMs + i * 110) % 520) / 520;
-      const sx = drawX + facing * (6 * px) + (hash01(i * 13) - 0.5) * 16 * px * p;
-      const sy = drawY + 2 * px - p * 12 * px + p * p * 10 * px;
-      drawPixelRect(ctx, sx, sy, px, px, i % 2 === 0 ? '#10B981' : '#A7F3D0');
+    // Animated swinging pixel wrench / code hammer + lively green/cyan pixel sparks + floating +N/-M
+    const swing = Math.sin(animClockMs * 0.028);
+    const hx = Math.round(clamp(drawX + facing * (9.5 * px), 22, width - 22));
+    const hy = drawY - 2 * px + Math.round(swing * 2.5 * px);
+    // Pixel wrench/hammer handle + glowing emerald/cyan head
+    drawPixelRect(ctx, hx - px, hy, 2 * px, 5 * px, '#94A3B8');
+    drawPixelRect(ctx, hx - 2.5 * px, hy - 2 * px, 5 * px, 2.5 * px, '#38BDF8');
+    drawPixelRect(ctx, hx - 1.5 * px, hy - 2 * px, 3 * px, px, '#A7F3D0');
+
+    for (let i = 0; i < 7; i += 1) {
+      const p = ((animClockMs + i * 95) % 500) / 500;
+      const sx = hx + (hash01(i * 13) - 0.5) * 14 * px * p;
+      const sy = hy + px - p * 11 * px + p * p * 10 * px;
+      drawPixelRect(ctx, sx, sy, px, px, i % 3 === 0 ? '#00F0FF' : i % 2 === 0 ? '#10B981' : '#A7F3D0');
     }
     const added = telemetry.diffAdded ?? 18;
     const removed = telemetry.diffRemoved ?? 0;
@@ -1869,87 +2066,150 @@ export function renderArenaFrame({
       const fy = by - 2 * px - Math.sin(p * Math.PI) * 14 + (hash01(i * 5) - 0.5) * 16;
       drawPixelRect(ctx, fx, fy, px, px, i % 2 === 0 ? '#FF3B5C' : '#F97316');
     }
-  } else if (mascotState === 'MCP_CALL') {
-    // Holographic pixel connector cable pulsing to an external pixel plug/gear node with tool badge
-    const nodeX = Math.round(clamp(drawX + 18 * px, 44, width - 44));
-    const nodeY = Math.round(drawY - 2 * px + Math.sin(animClockMs * 0.008) * 3);
-    const pulseCount = 8;
-    for (let i = 0; i <= pulseCount; i += 1) {
-      const t = i / pulseCount;
-      const cx = drawX + 7 * px + (nodeX - (drawX + 7 * px)) * t;
-      const cy = drawY + (nodeY - drawY) * t + Math.sin(t * Math.PI * 2 + animClockMs * 0.015) * 4;
-      const isPulse = Math.floor(animClockMs / 90) % pulseCount === i;
+  } else if (mascotState === 'MCP_CALL' || mascotState === 'WEB_SEARCH' || toolCategory === 'web_mcp') {
+    // Pixel satellite antenna dish pulling glowing data packets in along a curved signal arc
+    const dishX = Math.round(clamp(drawX + 16 * px, 38, width - 38));
+    const dishY = Math.round(drawY - 5 * px + Math.sin(animClockMs * 0.007) * 2.5);
+
+    // Curved pixel signal arc pulling glowing data packets inward toward mascot
+    const packets = 7;
+    for (let i = 0; i < packets; i += 1) {
+      const t = ((1 - ((animClockMs / 950 + i / packets) % 1)));
+      const arcX = drawX + 7 * px + (dishX - (drawX + 7 * px)) * t;
+      const arcY = drawY - px + (dishY - (drawY - px)) * t - Math.sin(t * Math.PI) * (4.5 * px);
+      const isPacket = i % 2 === 0;
       drawPixelRect(
         ctx,
-        cx,
-        cy,
-        isPulse ? px * 1.3 : px * 0.8,
-        isPulse ? px * 1.3 : px * 0.8,
-        isPulse ? '#F8FAFC' : i % 2 === 0 ? '#00F0FF' : '#A78BFA',
+        arcX,
+        arcY,
+        isPacket ? px * 1.25 : px * 0.75,
+        isPacket ? px * 1.25 : px * 0.75,
+        isPacket ? '#F8FAFC' : mascotState === 'MCP_CALL' ? '#A78BFA' : '#00F0FF',
       );
     }
 
-    // Holographic plug / gear hub
-    drawPixelRect(ctx, nodeX - 4 * px, nodeY - 4 * px, 8 * px, 8 * px, '#1E1B4B');
-    drawPixelRect(ctx, nodeX - 4 * px, nodeY - 4 * px, 8 * px, 2, '#A78BFA');
-    drawPixelRect(ctx, nodeX - 4 * px, nodeY + 4 * px - 2, 8 * px, 2, '#00F0FF');
-    drawPixelGear(ctx, nodeX, nodeY, 2.2 * px, animClockMs * 0.006, px * 0.45, '#00F0FF');
+    if (mascotState === 'MCP_CALL') {
+      // Holographic satellite plug / gear hub + sanitized tool badge
+      drawPixelRect(ctx, dishX - 4 * px, dishY - 3 * px, 8 * px, 7 * px, '#1E1B4B');
+      drawPixelRect(ctx, dishX - 4 * px, dishY - 3 * px, 8 * px, 2, '#A78BFA');
+      drawPixelRect(ctx, dishX - 4 * px, dishY + 4 * px - 2, 8 * px, 2, '#00F0FF');
+      drawPixelRect(ctx, dishX - px * 0.5, dishY - 6 * px, px, 3 * px, '#94A3B8');
+      drawPixelRect(ctx, dishX - px, dishY - 7 * px, 2 * px, px, '#00F0FF');
+      drawPixelGear(ctx, dishX, dishY + 0.5 * px, 2.2 * px, animClockMs * 0.006, px * 0.45, '#00F0FF');
 
-    // Clean sanitized tool badge
-    const badge = sanitizeToolBadge(telemetry.toolBadge, streamerMode);
-    ctx.save();
-    ctx.font = '700 8.5px "JetBrains Mono", monospace';
-    const bw = Math.ceil(ctx.measureText(badge).width) + 10;
-    const badgeCx = Math.round(clamp(nodeX, bw / 2 + 8, width - bw / 2 - 8));
-    drawPixelRect(ctx, badgeCx - bw / 2, nodeY + 5 * px, bw, 13, '#0B1120');
-    drawPixelRect(ctx, badgeCx - bw / 2, nodeY + 5 * px, bw, 1, '#A78BFA');
-    ctx.fillStyle = '#E0E7FF';
-    ctx.textAlign = 'center';
-    ctx.textBaseline = 'middle';
-    ctx.fillText(badge, badgeCx, nodeY + 5 * px + 7);
-    ctx.restore();
-  } else if (mascotState === 'WEB_SEARCH') {
-    // Pixel antenna/globe emitting cyan radar rings + 3 orbiting glowing mini web pages!
-    const globeX = Math.round(clamp(drawX + 12 * px, 34, width - 34));
-    const globeY = drawY - 4 * px;
-
-    // Expanding cyan pixel radar rings
-    for (let r = 0; r < 2; r += 1) {
-      const p = ((animClockMs + r * 550) % 1100) / 1100;
-      const radius = 3 * px + p * 12 * px;
+      const badge = sanitizeToolBadge(telemetry.toolBadge, streamerMode);
       ctx.save();
-      ctx.globalAlpha = clamp(1 - p, 0, 1) * 0.85;
-      ctx.strokeStyle = '#00F0FF';
-      ctx.lineWidth = 2;
-      ctx.strokeRect(
-        Math.round(globeX - radius),
-        Math.round(globeY - radius),
-        Math.round(radius * 2),
-        Math.round(radius * 2),
-      );
+      ctx.font = '700 8.5px "JetBrains Mono", monospace';
+      const bw = Math.ceil(ctx.measureText(badge).width) + 10;
+      const badgeCx = Math.round(clamp(dishX, bw / 2 + 8, width - bw / 2 - 8));
+      drawPixelRect(ctx, badgeCx - bw / 2, dishY + 5 * px, bw, 13, '#0B1120');
+      drawPixelRect(ctx, badgeCx - bw / 2, dishY + 5 * px, bw, 1, '#A78BFA');
+      ctx.fillStyle = '#E0E7FF';
+      ctx.textAlign = 'center';
+      ctx.textBaseline = 'middle';
+      ctx.fillText(badge, badgeCx, dishY + 5 * px + 7);
       ctx.restore();
-    }
+    } else {
+      // Expanding cyan pixel radar rings + pixel satellite dish/globe + 3 orbiting mini web pages
+      for (let r = 0; r < 2; r += 1) {
+        const p = ((animClockMs + r * 550) % 1100) / 1100;
+        const radius = 3 * px + p * 11 * px;
+        ctx.save();
+        ctx.globalAlpha = clamp(1 - p, 0, 1) * 0.8;
+        ctx.strokeStyle = '#00F0FF';
+        ctx.lineWidth = 2;
+        ctx.strokeRect(
+          Math.round(dishX - radius),
+          Math.round(dishY - radius),
+          Math.round(radius * 2),
+          Math.round(radius * 2),
+        );
+        ctx.restore();
+      }
+      // Satellite antenna dish + globe core
+      drawPixelRect(ctx, dishX - 2.5 * px, dishY - 2.5 * px, 5 * px, 5 * px, '#0284C7');
+      drawPixelRect(ctx, dishX - 1.5 * px, dishY - 1.5 * px, 3 * px, px, '#34D399');
+      drawPixelRect(ctx, dishX - px, dishY + 0.5 * px, 2 * px, px, '#38BDF8');
+      drawPixelRect(ctx, dishX - px * 0.5, dishY - 5 * px, px, 2.5 * px, '#E2E8F0');
+      drawPixelRect(ctx, dishX - px, dishY - 6 * px, 2 * px, px, '#00F0FF');
 
-    // Pixel globe core
-    drawPixelRect(ctx, globeX - 2.5 * px, globeY - 2.5 * px, 5 * px, 5 * px, '#0284C7');
-    drawPixelRect(ctx, globeX - 1.5 * px, globeY - 1.5 * px, 3 * px, px, '#34D399');
-    drawPixelRect(ctx, globeX - px, globeY + 0.5 * px, 2 * px, px, '#38BDF8');
-
-    // 3 orbiting glowing mini web-page pixel cards
-    for (let i = 0; i < 3; i += 1) {
-      const a = animClockMs * 0.0045 + (i * Math.PI * 2) / 3;
-      const pxCard = Math.round(drawX + Math.cos(a) * (15 * px));
-      const pyCard = Math.round(drawY - 3 * px + Math.sin(a) * (7 * px));
-      drawPixelRect(ctx, pxCard - 2 * px, pyCard - 2.5 * px, 4 * px, 5 * px, '#F8FAFC');
-      drawPixelRect(ctx, pxCard - 2 * px, pyCard - 2.5 * px, 4 * px, px, '#00F0FF');
-      drawPixelRect(ctx, pxCard - px, pyCard, 2 * px, px * 0.6, '#64748B');
+      for (let i = 0; i < 3; i += 1) {
+        const a = animClockMs * 0.0045 + (i * Math.PI * 2) / 3;
+        const pxCard = Math.round(clamp(drawX + Math.cos(a) * (14 * px), 16, width - 16));
+        const pyCard = Math.round(drawY - 3 * px + Math.sin(a) * (6.5 * px));
+        drawPixelRect(ctx, pxCard - 2 * px, pyCard - 2.5 * px, 4 * px, 5 * px, '#F8FAFC');
+        drawPixelRect(ctx, pxCard - 2 * px, pyCard - 2.5 * px, 4 * px, px, '#00F0FF');
+        drawPixelRect(ctx, pxCard - px, pyCard, 2 * px, px * 0.6, '#64748B');
+      }
     }
   } else if (mascotState === 'COMMAND_RUN') {
-    // Sweat drop while waiting on test console
+    if (toolCategory === 'test_validation') {
+      // Pixel test shield / bubbling validation flask held beside mascot
+      const fx = Math.round(clamp(drawX + facing * (10 * px), 26, width - 26));
+      const fy = drawY - 1 * px;
+      drawPixelRect(ctx, fx - 2.5 * px, fy - 3 * px, 5 * px, 6.5 * px, '#0F172A');
+      drawPixelRect(ctx, fx - 2.5 * px, fy - 3 * px, 5 * px, px, '#00F0FF');
+      drawPixelRect(ctx, fx - 2.5 * px, fy + 2.5 * px, 5 * px, px, '#00F0FF');
+      drawPixelRect(ctx, fx - 2.5 * px, fy - 3 * px, px, 6.5 * px, '#00F0FF');
+      drawPixelRect(ctx, fx + 1.5 * px, fy - 3 * px, px, 6.5 * px, '#00F0FF');
+      // Animated liquid/meter fill inside flask
+      const fillRatio = 0.35 + ((animClockMs % 900) / 900) * 0.55;
+      const fillH = Math.max(px, Math.round(4.5 * px * fillRatio));
+      drawPixelRect(ctx, fx - 1.5 * px, fy + 2.5 * px - fillH, 3 * px, fillH, '#10B981');
+      // Bubbling validation pixel
+      const bubY = fy + 2 * px - ((animClockMs % 600) / 600) * 4 * px;
+      drawPixelRect(ctx, fx - 0.5 * px, bubY, px, px, '#A7F3D0');
+    } else {
+      // Retro pixel mini-terminal desk right beside mascot with scrolling green lines
+      const tx = Math.round(clamp(drawX + facing * (10.5 * px), 30, width - 30));
+      const ty = drawY + 0.5 * px;
+      const tw = 9 * px;
+      const th = 7 * px;
+      drawPixelRect(ctx, tx - tw / 2, ty - th / 2, tw, th, '#334155');
+      drawPixelRect(ctx, tx - tw / 2 + px, ty - th / 2 + px, tw - 2 * px, th - 2 * px, '#04120B');
+      drawPixelRect(ctx, tx - tw / 2, ty - th / 2, tw, px * 0.7, '#10B981');
+      // Scrolling green terminal lines
+      const scrollTick = Math.floor(animClockMs / 160);
+      for (let lineIdx = 0; lineIdx < 3; lineIdx += 1) {
+        const lineW = (2.5 + ((scrollTick + lineIdx * 2) % 4)) * px;
+        drawPixelRect(
+          ctx,
+          tx - tw / 2 + 1.6 * px,
+          ty - th / 2 + (1.8 + lineIdx * 1.4) * px,
+          Math.min(tw - 3.2 * px, lineW),
+          Math.max(1.5, px * 0.65),
+          lineIdx === 2 && scrollTick % 2 === 0 ? '#A7F3D0' : '#10B981',
+        );
+      }
+      // Keyboard stand
+      drawPixelRect(ctx, tx - 3 * px, ty + th / 2, 6 * px, px * 1.2, '#475569');
+    }
+    // Sweat drop while command executes
     const drop = (animClockMs % 700) / 700;
     drawPixelRect(ctx, drawX - 8 * px, drawY - 6 * px + drop * 6 * px, px, px * 1.6, '#38BDF8');
   } else if (mascotState === 'TEST_PASS') {
-    // Celebratory pixel stars & green particle burst
+    // Expanding emerald green pass pulse ring + pixel shield + celebratory stars
+    const pulseP = (animClockMs % 900) / 900;
+    const pulseR = 6 * px + pulseP * 14 * px;
+    ctx.save();
+    ctx.globalAlpha = clamp(1 - pulseP, 0, 0.85);
+    ctx.strokeStyle = '#10B981';
+    ctx.lineWidth = Math.max(2, px * 0.6);
+    ctx.strokeRect(
+      Math.round(drawX - pulseR),
+      Math.round(drawY - pulseR * 0.85),
+      Math.round(pulseR * 2),
+      Math.round(pulseR * 1.7),
+    );
+    ctx.restore();
+
+    // Raised glowing emerald test shield
+    const shX = Math.round(clamp(drawX + 9.5 * px, 22, width - 22));
+    const shY = drawY - 3 * px;
+    drawPixelRect(ctx, shX - 2.5 * px, shY - 2.5 * px, 5 * px, 5 * px, '#10B981');
+    drawPixelRect(ctx, shX - 1.5 * px, shY + 2.5 * px, 3 * px, px, '#059669');
+    drawPixelRect(ctx, shX - px, shY - px, 2 * px, 2 * px, '#D1FAE5');
+
     for (let i = 0; i < 8; i += 1) {
       const a = (i / 8) * Math.PI * 2 + animClockMs * 0.004;
       const p = ((animClockMs + i * 90) % 750) / 750;
@@ -1962,21 +2222,50 @@ export function renderArenaFrame({
       }
     }
   } else if (mascotState === 'BIG_BUILD_WIN') {
-    // Giant glowing pixel trophy beside celebrating mascot
-    drawPixelTrophy(ctx, drawX + 13 * px, drawY - 2 * px, px * 0.85, animClockMs * 0.002);
+    // Expanding emerald pass pulse + giant glowing pixel trophy beside celebrating mascot
+    const pulseP = (animClockMs % 1000) / 1000;
+    const pulseR = 7 * px + pulseP * 15 * px;
+    ctx.save();
+    ctx.globalAlpha = clamp(1 - pulseP, 0, 0.75);
+    ctx.strokeStyle = '#10B981';
+    ctx.lineWidth = Math.max(2, px * 0.65);
+    ctx.strokeRect(
+      Math.round(drawX - pulseR),
+      Math.round(drawY - pulseR * 0.85),
+      Math.round(pulseR * 2),
+      Math.round(pulseR * 1.7),
+    );
+    ctx.restore();
+    drawPixelTrophy(
+      ctx,
+      Math.round(clamp(drawX + 13 * px, 34, width - 34)),
+      drawY - 2 * px,
+      px * 0.85,
+      animClockMs * 0.002,
+    );
   } else if (mascotState === 'TEST_FAIL' || mascotState === 'ERROR') {
-    // Spinning dizzy stars above head + electric shock bolts + subtle red flash
+    // Spinning dizzy stars + red static crackle sparks + dark smoke puffs + subtle red flash
     for (let i = 0; i < 3; i += 1) {
       const a = animClockMs * 0.009 + (i * Math.PI * 2) / 3;
       const sx = drawX + Math.cos(a) * (7 * px);
       const sy = drawY - 10 * px + Math.sin(a) * (2.2 * px);
       drawPixelStar(ctx, sx, sy, px * 0.55, '#FDE047');
     }
+    // Red static sparks + rising smoke puffs
+    for (let i = 0; i < 5; i += 1) {
+      const sp = ((animClockMs + i * 160) % 760) / 760;
+      const smX = drawX + (i % 2 === 0 ? -7 * px : 7 * px) + Math.sin(sp * 5 + i) * 5;
+      const smY = drawY - 2 * px - sp * (11 * px);
+      ctx.save();
+      ctx.globalAlpha = clamp(1 - sp, 0, 0.75);
+      drawPixelRect(ctx, smX, smY, (1.3 + sp) * px, (1.3 + sp) * px, i % 2 === 0 ? '#475569' : '#FF3B5C');
+      ctx.restore();
+    }
     // Electric lightning bolt flicker
     if (Math.floor(animClockMs / 90) % 2 === 0) {
-      drawPixelRect(ctx, drawX - 10 * px, drawY - 4 * px, 2 * px, px, '#00F0FF');
+      drawPixelRect(ctx, drawX - 10 * px, drawY - 4 * px, 2 * px, px, '#FF3B5C');
       drawPixelRect(ctx, drawX - 9 * px, drawY - 3 * px, 2 * px, px, '#FEF08A');
-      drawPixelRect(ctx, drawX + 8 * px, drawY - 2 * px, 2 * px, px, '#00F0FF');
+      drawPixelRect(ctx, drawX + 8 * px, drawY - 2 * px, 2 * px, px, '#FF3B5C');
     }
     if (eventAgeMs < 350) {
       ctx.save();
@@ -2111,6 +2400,7 @@ export function eventTypeDisplayTone(type: AgentEventType): string {
       return '#A78BFA';
     case 'WEB_SEARCH':
     case 'FILE_READ':
+    case 'USER_PROMPT':
       return '#00F0FF';
     case 'FILE_DELETE':
     case 'HIGHLIGHT':

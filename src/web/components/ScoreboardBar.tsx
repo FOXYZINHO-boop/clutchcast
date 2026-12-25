@@ -1,3 +1,5 @@
+import { useMemo, useState } from 'react';
+import { createPortal } from 'react-dom';
 import { Film, Pause, Play, RotateCcw, Sparkles, Volume2, VolumeX } from 'lucide-react';
 import {
   formatActionLogLabel,
@@ -7,6 +9,8 @@ import {
   type TimelineMode,
 } from '../../core/index.js';
 import type { PlaybackSpeed } from '../hooks/usePlayback.js';
+import type { ClipTrimRange } from '../utils/clipTrim.js';
+import { eventIndexAt, timelineBadge, type ReplayJump } from '../utils/playerNavigation.js';
 
 interface ScoreboardBarProps {
   replay: MatchReplay;
@@ -20,6 +24,7 @@ interface ScoreboardBarProps {
   timelineMode: TimelineMode;
   realDurationMs?: number;
   isCompressed?: boolean;
+  streamerMode?: boolean;
   onTogglePlay: () => void;
   onChangeSpeed: (speed: PlaybackSpeed) => void;
   onChangeTimelineMode: (mode: TimelineMode) => void;
@@ -28,9 +33,22 @@ interface ScoreboardBarProps {
   onInspectEvent?: (event: AgentEvent) => void;
   onRestart: () => void;
   onOpenExport: () => void;
+  availableJumps: Record<ReplayJump, boolean>;
+  onJump: (kind: ReplayJump) => void;
+  trimRange?: ClipTrimRange;
+  onSetTrim: (edge: 'in' | 'out') => void;
+  onClearTrim: () => void;
 }
 
 const SPEEDS: PlaybackSpeed[] = [1, 2, 4, 8];
+const JUMPS = [
+  { kind: 'error', label: 'Next Error', key: 'E' },
+  { kind: 'clutch', label: 'Next Clutch', key: 'C' },
+  { kind: 'subagent', label: 'Next Subagent', key: 'U' },
+  { kind: 'prompt', label: 'Next Prompt', key: 'P' },
+] as const;
+const SMALL_CONTROL =
+  'border border-[#222B3C] bg-[#0B0E14] px-2 py-0.5 text-[10px] font-bold text-[#CBD5E1] hover:text-[#00F0FF] disabled:opacity-40';
 
 function formatTimer(ms: number): string {
   const clamped = Math.max(0, ms);
@@ -77,6 +95,7 @@ export function ScoreboardBar({
   timelineMode,
   realDurationMs,
   isCompressed = false,
+  streamerMode = true,
   onTogglePlay,
   onChangeSpeed,
   onChangeTimelineMode,
@@ -85,13 +104,50 @@ export function ScoreboardBar({
   onInspectEvent,
   onRestart,
   onOpenExport,
+  availableJumps,
+  onJump,
+  trimRange,
+  onSetTrim,
+  onClearTrim,
 }: ScoreboardBarProps) {
+  const [hover, setHover] = useState<{ x: number; y: number; offsetMs: number } | null>(null);
   const duration = Math.max(1, replay.durationMs);
   const progressPct = Math.min(100, Math.max(0, (currentTimeMs / duration) * 100));
 
-  const markers = replay.events
-    .map((ev) => ({ ev, color: markerColor(ev) }))
-    .filter((item): item is { ev: AgentEvent; color: string } => item.color !== null);
+  const markers = useMemo(
+    () =>
+      replay.events
+        .filter((ev) => ev.type !== 'USER_PROMPT')
+        .map((ev) => ({ ev, color: markerColor(ev) }))
+        .filter((item): item is { ev: AgentEvent; color: string } => item.color !== null),
+    [replay.events],
+  );
+
+  const promptMarkers = useMemo(() => {
+    const list: Array<{ ev: AgentEvent; num: number }> = [];
+    let seq = 0;
+    for (const ev of replay.events) {
+      if (ev.type === 'USER_PROMPT') {
+        seq += 1;
+        list.push({ ev, num: ev.promptIndex ?? seq });
+      }
+    }
+    return list;
+  }, [replay.events]);
+
+  const hoverEvent = hover ? replay.events[eventIndexAt(replay.events, hover.offsetMs)] : undefined;
+  const hoverBadge = hoverEvent ? timelineBadge(hoverEvent) : undefined;
+  const hoverLabel = hoverEvent
+    ? hoverEvent.type === 'USER_PROMPT'
+      ? hoverEvent.promptIndex && hoverEvent.promptIndex >= 2
+        ? `Prompt #${hoverEvent.promptIndex} · Follow-up`
+        : `Prompt #${hoverEvent.promptIndex ?? 1}`
+      : formatActionLogLabel(hoverEvent)
+    : 'Match started';
+  const hoverSubDetail =
+    !streamerMode && hoverEvent?.type === 'USER_PROMPT' && hoverEvent.detail
+      ? hoverEvent.detail.slice(0, 60)
+      : null;
 
   const handleTrackClick = (e: React.MouseEvent<HTMLDivElement>) => {
     const rect = e.currentTarget.getBoundingClientRect();
@@ -114,6 +170,21 @@ export function ScoreboardBar({
           aria-valuenow={Math.round(currentTimeMs)}
           tabIndex={0}
           onClick={handleTrackClick}
+          onPointerMove={(event) => {
+            if (event.pointerType === 'touch') return;
+            const rect = event.currentTarget.getBoundingClientRect();
+            const ratio =
+              rect.width > 0
+                ? Math.min(1, Math.max(0, (event.clientX - rect.left) / rect.width))
+                : 0;
+            const margin = Math.min(116, window.innerWidth / 2);
+            setHover({
+              x: Math.min(window.innerWidth - margin, Math.max(margin, event.clientX)),
+              y: rect.top,
+              offsetMs: ratio * duration,
+            });
+          }}
+          onPointerLeave={() => setHover(null)}
           className="group relative h-5 cursor-pointer select-none"
         >
           {/* Base rail */}
@@ -123,6 +194,16 @@ export function ScoreboardBar({
             className="absolute top-1/2 left-0 h-1.5 -translate-y-1/2 bg-[#00F0FF]"
             style={{ width: `${progressPct}%` }}
           />
+          {trimRange && (
+            <div
+              aria-hidden="true"
+              className="pointer-events-none absolute inset-y-0 border-x border-[#F59E0B] bg-[#F59E0B]/30"
+              style={{
+                left: `${(trimRange.startMs / duration) * 100}%`,
+                right: `${100 - (trimRange.endMs / duration) * 100}%`,
+              }}
+            />
+          )}
 
           {/* Event markers (errors, highlights, big builds, subagents, match end) */}
           {markers.map(({ ev, color }) => {
@@ -149,12 +230,98 @@ export function ScoreboardBar({
             );
           })}
 
+          {/* Discrete Prompt Markers (P1, P2, P3...) */}
+          {promptMarkers.map(({ ev, num }) => {
+            const leftPct = Math.min(98, Math.max(2, (ev.offsetMs / duration) * 100));
+            const markerTitle = num >= 2 ? `Prompt #${num} · Follow-up` : `Prompt #${num}`;
+            return (
+              <button
+                key={`prompt-${ev.id}`}
+                type="button"
+                title={markerTitle}
+                aria-label={markerTitle}
+                onClick={(event) => {
+                  event.stopPropagation();
+                  if (onInspectEvent) {
+                    onInspectEvent(ev);
+                  } else {
+                    onSeek(ev.offsetMs);
+                  }
+                }}
+                style={{ left: `${leftPct}%` }}
+                className="font-mono-tech absolute top-1/2 z-10 -translate-x-1/2 -translate-y-1/2 border border-[#00F0FF] bg-[#0B0E14] px-1 py-0 text-[8.5px] leading-tight font-bold text-[#00F0FF] shadow-[0_0_6px_rgba(0,240,255,0.35)] transition-transform hover:scale-115 hover:bg-[#00F0FF] hover:text-[#0B0E14]"
+              >
+                P{num}
+              </button>
+            );
+          })}
+
           {/* Playhead thumb */}
           <div
             className="pointer-events-none absolute top-1/2 h-4 w-1.5 -translate-x-1/2 -translate-y-1/2 bg-[#F8FAFC] shadow-[0_0_8px_#00F0FF]"
             style={{ left: `${progressPct}%` }}
           />
         </div>
+        {hover &&
+          createPortal(
+            <div
+              role="tooltip"
+              className="pointer-events-none fixed z-30 w-max max-w-[min(220px,95vw)] -translate-x-1/2 -translate-y-full border border-[#00F0FF]/60 bg-[#0B0E14] px-2 py-1 text-[10px] text-[#F8FAFC] shadow-lg"
+              style={{ left: hover.x, top: hover.y }}
+            >
+              <div className="text-[#8B9BB4]">
+                {formatTimer(hover.offsetMs)} · Round {hoverEvent?.turn ?? 1}
+              </div>
+              <div className="truncate">{hoverLabel}</div>
+              {hoverSubDetail && (
+                <div className="truncate text-[9px] text-[#8B9BB4]">{hoverSubDetail}</div>
+              )}
+              {hoverBadge && <div className="text-[#00F0FF]">{hoverBadge}</div>}
+            </div>,
+            document.body,
+          )}
+      </div>
+
+      <div className="mb-2 flex flex-wrap items-center gap-1.5">
+        {JUMPS.map(({ kind, label, key }) => (
+          <button
+            key={kind}
+            type="button"
+            aria-label={label}
+            title={`${label} (${key})`}
+            className={SMALL_CONTROL}
+            disabled={!availableJumps[kind]}
+            onClick={() => onJump(kind)}
+          >
+            {label} <kbd className="text-[#8B9BB4]">{key}</kbd>
+          </button>
+        ))}
+        <button
+          type="button"
+          title="Set In ([)"
+          className={SMALL_CONTROL}
+          onClick={() => onSetTrim('in')}
+        >
+          Set In
+        </button>
+        <button
+          type="button"
+          title="Set Out (])"
+          className={SMALL_CONTROL}
+          onClick={() => onSetTrim('out')}
+        >
+          Set Out
+        </button>
+        {trimRange && (
+          <>
+            <button type="button" className={SMALL_CONTROL} onClick={onClearTrim}>
+              Clear Trim
+            </button>
+            <span className="text-[10px] text-[#F59E0B]">
+              Clip: {((trimRange.endMs - trimRange.startMs) / 1_000).toFixed(1)}s
+            </span>
+          </>
+        )}
       </div>
 
       {/* Controls + Live Esports Scoreboard */}

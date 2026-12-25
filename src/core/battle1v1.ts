@@ -1,4 +1,4 @@
-import { sanitizeMatchReplay } from './privacy.js';
+import { isPublicModelId, sanitizeMatchReplay } from './privacy.js';
 import { buildPlaybackTimeline } from './pacing.js';
 import type { AgentMascotId, MatchOutcome, MatchReplay } from './types.js';
 
@@ -11,12 +11,16 @@ export interface Battle1v1SideStats {
   agentLabel: string;
   mascotId: AgentMascotId;
   model: string;
+  modelsUsed?: string[];
+  privateModelsUsed?: string[];
   outcome: MatchOutcome;
   totalCostUsd: number;
   totalErrors: number;
   unresolvedErrors: number;
   totalRounds: number;
   totalSubagents: number;
+  totalPrompts: number;
+  isOneShotPrompt: boolean;
   durationMs: number;
   pacedDurationMs: number;
   badges: string[];
@@ -69,25 +73,49 @@ function buildSideStats(
   const totalErrors = replay.stats.errors + replay.stats.testsFailed;
   const unresolvedErrors = countUnresolvedErrors(replay);
   const totalSubagents = replay.events.filter((e) => e.type === 'SUBAGENT_SPAWN').length;
+  const promptEventsCount = replay.events.filter((e) => e.type === 'USER_PROMPT').length;
+  const totalPrompts =
+    replay.totalPrompts ?? replay.stats.totalPrompts ?? promptEventsCount;
+  const isOneShotPrompt = replay.outcome === 'VICTORY' && totalPrompts === 1;
   const pacedDurationMs =
     pacedMsOverride ?? buildPlaybackTimeline(replay, { smartPacing: true, mode: 'full' }).pacedDurationMs;
 
   const privateReplay = sanitizeMatchReplay(replay);
+  const exactModel = replay.model?.trim() || 'Unknown model';
+  const resolvedPrivateModel = isPublicModelId(privateReplay.model)
+    ? privateReplay.model
+    : privateReplay.cleanModelName;
+  const rawModelsUsed =
+    replay.modelsUsed && replay.modelsUsed.length > 0
+      ? replay.modelsUsed
+      : exactModel !== 'Unknown model'
+        ? [exactModel]
+        : [];
+  const privateModelsUsed = (
+    privateReplay.modelsUsed && privateReplay.modelsUsed.length > 0
+      ? privateReplay.modelsUsed
+      : [privateReplay.model]
+  ).filter((m) => isPublicModelId(m));
+
   return {
     privateTitle: privateReplay.title,
-    privateModel: privateReplay.cleanModelName,
+    privateModel: resolvedPrivateModel,
     matchId: replay.id,
     title: titleOverride?.trim() || replay.title,
     agent: replay.agent,
     agentLabel: replay.agentLabel,
     mascotId: replay.mascotId,
-    model: replay.cleanModelName || replay.model,
+    model: exactModel,
+    modelsUsed: rawModelsUsed,
+    privateModelsUsed,
     outcome: replay.outcome,
     totalCostUsd: Math.round(replay.stats.totalCostUsd * 1_000_000) / 1_000_000,
     totalErrors,
     unresolvedErrors,
     totalRounds: Math.max(1, replay.stats.turns),
     totalSubagents,
+    totalPrompts,
+    isOneShotPrompt,
     durationMs: replay.durationMs,
     pacedDurationMs,
     badges: [],
