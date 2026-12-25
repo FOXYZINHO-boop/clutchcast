@@ -1,0 +1,6 @@
+import{c as h}from"./index-BOb-KMxm.js";/**
+ * @license lucide-react v0.487.0 - ISC
+ *
+ * This source code is licensed under the ISC license.
+ * See the LICENSE file in the root directory of this source tree.
+ */const u=[["path",{d:"M20 13c0 5-3.5 7.5-7.66 8.95a1 1 0 0 1-.67-.01C7.5 20.5 4 18 4 13V6a1 1 0 0 1 1-1c2 0 4.5-1.2 6.24-2.72a1.17 1.17 0 0 1 1.52 0C14.51 3.81 17 5 19 5a1 1 0 0 1 1 1z",key:"oel41y"}],["path",{d:"M12 8v4",key:"1got3b"}],["path",{d:"M12 16h.01",key:"1drbdi"}]],m=h("shield-alert",u);function M(e,t){return t&&!/^(?:(?:match|upload)-[a-f0-9-]{32,36}|demo-[a-z]+-[a-z]+)$/.test(e)?"private-match":e.replace(/[^a-zA-Z0-9_-]/g,"").slice(0,14)||"match"}function f(e,t,l,c,r){if(r<=8)return 0;const n=e.measureText(t).width;if(n<=r)return e.fillText(t,l,c),n;if(e.measureText("…").width>r)return 0;const s=Array.from(t);let a=0,o=s.length;for(;a+1<o;){const i=Math.floor((a+o)/2);e.measureText(s.slice(0,i).join("")+"…").width<=r?a=i:o=i}const d=s.slice(0,a).join("")+"…";return e.fillText(d,l,c),e.measureText(d).width}function T(e,t,l,c,r,n,s){const a='"JetBrains Mono", ui-monospace, Consolas, monospace';e.save(),e.font=`700 ${n}px ${a}`;const o=e.measureText(t).width;if(o>r){const i=Math.floor(n*r/o*10)/10;e.font=`700 ${Math.max(s,i)}px ${a}`}const d=f(e,t,l,c,r);return e.restore(),d}export{m as S,T as a,f as d,M as e};

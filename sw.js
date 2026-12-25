@@ -30,6 +30,15 @@ self.addEventListener('activate', (event) => {
   );
 });
 
+function canCache(response) {
+  return response?.ok && response.type === 'basic' && !response.redirected &&
+    !/\bno-store\b/i.test(response.headers.get('Cache-Control') ?? '');
+}
+
+function canCachePage(response) {
+  return canCache(response) && /^text\/html\b/i.test(response.headers.get('Content-Type') ?? '');
+}
+
 self.addEventListener('fetch', (event) => {
   const { request } = event;
   if (request.method !== 'GET') return;
@@ -38,7 +47,12 @@ self.addEventListener('fetch', (event) => {
 
   // Strictly bypass all API routes and the service worker script itself — never intercept or cache
   if (url.origin !== scope.origin || !url.pathname.startsWith(scope.pathname)) return;
-  const assetPath = url.pathname.slice(scope.pathname.length);
+  let assetPath;
+  try {
+    assetPath = decodeURIComponent(url.pathname.slice(scope.pathname.length));
+  } catch {
+    return;
+  }
   if (assetPath === 'api' || assetPath.startsWith('api/') || assetPath === 'sw.js') return;
 
   const isHtmlNavigation =
@@ -51,7 +65,7 @@ self.addEventListener('fetch', (event) => {
     event.respondWith(
       fetch(request, { cache: 'no-cache' })
         .then((response) => {
-          if (response.ok && response.type === 'basic') {
+          if (canCachePage(response)) {
             const copy = response.clone();
             event.waitUntil(caches.open(CACHE_NAME).then((cache) => cache.put(INDEX_URL, copy)).catch(() => {}));
           }
@@ -59,7 +73,7 @@ self.addEventListener('fetch', (event) => {
         })
         .catch(async () => {
           const cached = await caches.match(INDEX_URL, { cacheName: CACHE_NAME });
-          return cached || Response.error();
+          return canCachePage(cached) ? cached : Response.error();
         }),
     );
     return;
@@ -74,13 +88,14 @@ self.addEventListener('fetch', (event) => {
   if (!isStaticAsset) return;
 
   event.respondWith(
-    caches.match(request, { cacheName: CACHE_NAME }).then((cached) => {
+    caches.match(request, { cacheName: CACHE_NAME }).then((stored) => {
+      const cached = canCache(stored) ? stored : undefined;
       if (cached && assetPath.startsWith('assets/')) {
         return cached;
       }
       return fetch(request)
         .then((response) => {
-          if (response.ok && response.type === 'basic') {
+          if (canCache(response)) {
             const copy = response.clone();
             event.waitUntil(caches.open(CACHE_NAME).then((cache) => cache.put(request, copy)).catch(() => {}));
           }
